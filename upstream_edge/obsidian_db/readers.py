@@ -193,20 +193,7 @@ def forecasts(
         """,
         tuple(params),
     )
-    pieces = [
-        Forecast(
-            prop_id=str(row["prop_id"]),
-            model=str(row["model"]),
-            phase=_enum_from_db(Phase, str(row["phase"]).upper(), field="Forecast.phase"),
-            start=_date_from_db(row["start"], field="Forecast.start"),
-            type_curve=_optional_str(row["type_curve"]),
-            rate_init=_optional_float(row["rate_init"], field="Forecast.rate_init"),
-            decline_init=_optional_float(row["decline_init"], field="Forecast.decline_init"),
-            b_factor=_optional_float(row["b_factor"], field="Forecast.b_factor"),
-            decline_min=_optional_float(row["decline_min"], field="Forecast.decline_min"),
-        )
-        for row in rows
-    ]
+    pieces = [_forecast_segment(row) for row in rows]
     stored = _stored_monthly_volumes(conn, where, tuple(params))
     # Each phase in order of start, the stored months ahead of a segment that
     # starts with them. Sorted here, not in SQL: a file can spell a phase in
@@ -220,6 +207,35 @@ def forecasts(
             piece.start,
             piece.monthly_volumes is None,
         ),
+    )
+
+
+def _forecast_segment(row: sqlite3.Row) -> Forecast:
+    """Build a ``Forecast`` from one row of the Forecast table.
+
+    A type-curve segment's four numbers are always None, whatever the file
+    holds. Obsidian leaves them empty when the curve is applied and fills them
+    with 0.0 the next time it opens the file. The curve gives the segment its
+    shape; the only use Obsidian has for the numbers is as the rate an incline
+    just before it ramps to, which ``set_forecast`` does not allow.
+    """
+    type_curve = _optional_str(row["type_curve"])
+
+    def number(column: str) -> float | None:
+        if type_curve:
+            return None
+        return _optional_float(row[column], field=f"Forecast.{column}")
+
+    return Forecast(
+        prop_id=str(row["prop_id"]),
+        model=str(row["model"]),
+        phase=_enum_from_db(Phase, str(row["phase"]).upper(), field="Forecast.phase"),
+        start=_date_from_db(row["start"], field="Forecast.start"),
+        type_curve=type_curve,
+        rate_init=number("rate_init"),
+        decline_init=number("decline_init"),
+        b_factor=number("b_factor"),
+        decline_min=number("decline_min"),
     )
 
 

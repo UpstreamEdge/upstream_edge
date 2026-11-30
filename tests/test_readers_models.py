@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 from conftest import exec_sql
 
 from upstream_edge.obsidian_db import (
     Database,
     DiffType,
     ExpenseModelKind,
+    ForecastKind,
     Phase,
     TaxModelKind,
 )
@@ -54,6 +56,72 @@ def test_forecasts_reader(tmp_path):
     assert water.type_curve == "TC_A"
     assert water.rate_init is None
     assert water.decline_min is None
+
+
+FORECAST_TABLE = (
+    "create table Forecast (prop_id text, model text, phase text, start text, "
+    "type_curve text, rate_init real, decline_init real, b_factor real, decline_min real)"
+)
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        (None, None, None, None),  # what Obsidian writes when a type curve is applied
+        (0.0, 0.0, 0.0, 0.0),  # after Obsidian opens the file again
+        (350.0, 0.6, 1.2, 0.06),  # written by another tool
+        ("n/a", "", "x", "?"),  # junk: Obsidian ignores these columns, so the read must not fail
+    ],
+)
+def test_type_curve_segment_numbers_always_read_none(tmp_path, held):
+    db_path = tmp_path / "curve.obsdb"
+    exec_sql(
+        db_path,
+        [
+            FORECAST_TABLE.replace("real", "numeric"),
+            (
+                "insert into Forecast values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("P1", "BASE", "OIL", "2026-01-01", "TC_A", *held),
+            ),
+            (
+                "insert into Forecast values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("P1", "BASE", "GAS", "2026-01-01", "", 0.0, 0.0, 0.0, 0.0),
+            ),
+        ],
+    )
+    with Database.open(db_path) as db:
+        gas, oil = db.forecasts("P1")
+    assert (oil.kind, oil.type_curve) == (ForecastKind.TYPE_CURVE, "TC_A")
+    assert (oil.rate_init, oil.decline_init, oil.b_factor, oil.decline_min) == (None,) * 4
+    # A decline segment keeps its zeros: a rate of 0 is a valid forecast.
+    assert gas.kind is ForecastKind.DECLINE
+    assert (gas.rate_init, gas.decline_init, gas.b_factor, gas.decline_min) == (0.0,) * 4
+
+
+def test_type_curve_segment_numbers_are_nan_in_a_dataframe(tmp_path):
+    pytest.importorskip("pandas")
+    db_path = tmp_path / "curve.obsdb"
+    exec_sql(
+        db_path,
+        [
+            FORECAST_TABLE,
+            (
+                "insert into Forecast values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("P1", "BASE", "OIL", "2026-01-01", "TC_A", 0.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                "insert into Forecast values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("P1", "BASE", "GAS", "2026-01-01", None, 900.0, 0.7, 1.1, 0.06),
+            ),
+        ],
+    )
+    with Database.open(db_path) as db:
+        frame = db.forecasts_df("P1")
+    numbers = frame[["rate_init", "decline_init", "b_factor", "decline_min"]]
+    assert frame["phase"].tolist() == ["GAS", "OIL"]
+    assert numbers.isna().all(axis=1).tolist() == [False, True]
+    assert frame["type_curve"].notna().tolist() == [False, True]
+    assert numbers.iloc[0].tolist() == [900.0, 0.7, 1.1, 0.06]
 
 
 def test_shared_economic_model_readers(tmp_path):
@@ -130,3 +198,24 @@ def test_shared_economic_model_readers(tmp_path):
     assert tax.effective_date == date(2026, 1, 1)
     assert diff.oil_method is DiffType.DOLLAR
     assert shrink_yield.gas_shrink_frac == 0.12
+
+
+@pytest.mark.parametrize("curves", [[], ["TC_A"], ["TC_A", None]])
+def test_forecast_number_columns_are_always_numeric_in_a_dataframe(tmp_path, curves):
+    """An empty result, and one that is all type curves, must not turn the
+    number columns into text columns."""
+    pytest.importorskip("pandas")
+    db_path = tmp_path / "curve.obsdb"
+    inserts = [
+        (
+            "insert into Forecast values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("P1", "BASE", phase, "2026-01-01", curve, 900.0, 0.7, 1.1, 0.06),
+        )
+        for phase, curve in zip(("OIL", "GAS"), curves, strict=False)
+    ]
+    exec_sql(db_path, [FORECAST_TABLE, *inserts])
+    with Database.open(db_path) as db:
+        frame = db.forecasts_df("P1")
+    numbers = frame[["rate_init", "decline_init", "b_factor", "decline_min"]]
+    assert [str(kind) for kind in numbers.dtypes] == ["float64"] * 4
+    assert int(numbers["rate_init"].notna().sum()) == curves.count(None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import sqlite3
@@ -10,6 +11,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from datetime import date
 from enum import StrEnum
+from typing import TypeVar, cast
 
 from . import _field_refs
 from ._changelog import (
@@ -37,11 +39,14 @@ from ._sql import (
 from ._validation import (
     reject_reserved_name,
     require_number,
+    storable,
     validate_api10,
+    validate_at_least_zero,
     validate_month,
     validate_new_prop_id,
     validate_percent_0_100,
     validate_percentage,
+    validate_tax_rate,
 )
 from .enums import (
     AttributeType,
@@ -104,6 +109,7 @@ MAIN_COLUMNS: tuple[str, ...] = (
 )
 
 LOGGER = logging.getLogger("upstream_edge.obsidian_db")
+_Segment = TypeVar("_Segment")
 
 _SYNTHETIC_MODEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("Expense", "ExpenseModel", "exp_model_name", "exp_model_name"),
@@ -427,18 +433,33 @@ def set_forecast(
     scenario references the name through ``set_scenario(forecast_model=...)``.
     Stored monthly volumes the phase starts with are left as they are, with a
     warning: they take precedence over a segment for the months they cover.
+
+    Decline segments are rounded the way Obsidian saves them: rate and b-factor
+    to two decimals, declines to four. For a segment with a ``type_curve``,
+    only the curve name is saved.
     """
     _require_enum(phase, Phase, method="set_forecast", param="phase")
+    reject_reserved_name(model, field="model", method="set_forecast")
     _require_well(conn, prop_id, method="set_forecast")
     if not segments:
         raise ValidationError(
             "set_forecast: segments cannot be empty; use delete_forecast to clear"
         )
-    starts = [segment.start for segment in segments]
-    if len(starts) != len(set(starts)):
-        raise ValidationError("set_forecast: duplicate segment start dates are not allowed")
     for segment in segments:
         _require_segment_numbers(segment)
+    segments = sorted(segments, key=lambda item: _as_date(item.start))
+    for earlier, later in itertools.pairwise(segments):
+        if _as_date(earlier.start) == _as_date(later.start):
+            raise ValidationError(
+                f"set_forecast: two segments start on {_as_date(later.start)}; duplicate "
+                "segment start dates are not allowed"
+            )
+        if _is_incline(earlier) and _curve_name(later) is not None:
+            raise ValidationError(
+                f"set_forecast: the incline starting {_as_date(earlier.start)} is followed by a "
+                "type-curve segment. An incline ramps up to the next segment's rate_init, and a "
+                "type-curve segment has none; follow an incline with a decline segment."
+            )
     stored = _stored_volumes(conn, " WHERE prop_id = ? AND model = ?", [prop_id, model], phase)
     if stored:
         _, _, first, months = stored[0]
@@ -459,7 +480,7 @@ def set_forecast(
         "DELETE FROM Forecast WHERE prop_id = ? AND model = ? AND upper(phase) = ?",
         (prop_id, model, phase.value),
     )
-    for segment in sorted(segments, key=lambda item: item.start):
+    for segment in segments:
         conn.execute(
             """
             INSERT INTO Forecast (
@@ -472,11 +493,8 @@ def set_forecast(
                 model,
                 phase.value,
                 _as_date(segment.start).isoformat(),
-                segment.type_curve,
-                segment.rate_init,
-                segment.decline_init,
-                segment.b_factor,
-                segment.decline_min,
+                _curve_name(segment),
+                *_stored_segment_numbers(segment),
             ),
         )
     return [well_change(FORECAST, prop_id, model)]
@@ -538,15 +556,28 @@ def set_price_model(
     Stores a named, shared deck only. It is applied to a scenario's wells
     globally via ``set_scenario(price_model=name)``; there is no per-well price
     assignment.
+
+    Prices are monthly: each segment is saved on the first day of its month,
+    and only one segment is allowed per month. Prices are rounded to five
+    decimals, as Obsidian saves them.
     """
     reject_reserved_name(name, field="name", method="set_price_model")
     _require_segments(segments, method="set_price_model", delete_method="delete_price_model")
-    _require_unique_dates([segment.start_date for segment in segments], method="set_price_model")
+    for segment in segments:
+        for field in ("oil", "gas", "ngl"):
+            require_number(getattr(segment, field), field=field, method="set_price_model")
+    _require_one_per_month([segment.start_date for segment in segments], method="set_price_model")
     conn.execute("DELETE FROM PriceModel WHERE price_model_name = ?", (name,))
-    for segment in sorted(segments, key=lambda item: item.start_date):
+    for segment in sorted(segments, key=lambda item: _as_date(item.start_date)):
         conn.execute(
             "INSERT INTO PriceModel (price_model_name, start_date, oil, gas, ngl) VALUES (?, ?, ?, ?, ?)",
-            (name, _as_date(segment.start_date).isoformat(), segment.oil, segment.gas, segment.ngl),
+            (
+                name,
+                _month(segment.start_date).isoformat(),
+                _stored(segment.oil, 5),
+                _stored(segment.gas, 5),
+                _stored(segment.ngl, 5),
+            ),
         )
     return [table_change(PRICE_MODEL, name)]
 
@@ -566,24 +597,41 @@ def set_expense_model(
     name: str,
     segments: list[ExpenseModelSegment],
 ) -> list[Change]:
-    """Replace a shared expense model."""
+    """Replace a shared expense model.
+
+    The model is saved the way Obsidian saves it, so ``expense_models()`` can
+    return it in a different form than you passed in:
+
+    - A model with a single segment is saved as ``SIMPLE``, whatever its start.
+    - In a model with several segments, a ``SIMPLE`` segment is saved with the
+      date 2000-01-01.
+    - An age-based model whose first segment starts after month 0 gets an
+      extra month-0 copy of that segment.
+    - The fixed cost is rounded to two decimals, the variable costs to four.
+    """
     reject_reserved_name(name, field="name", method="set_expense_model")
     _require_segments(segments, method="set_expense_model", delete_method="delete_expense_model")
-    segment_keys = [
-        _expense_model_type(segment, method="set_expense_model") for segment in segments
-    ]
-    _require_unique_text(segment_keys, method="set_expense_model", label="model_type")
+    for segment in segments:
+        _expense_model_type(segment, method="set_expense_model")
+        for field in ("fixed_monthly", "variable_oil", "variable_gas", "variable_water"):
+            require_number(getattr(segment, field), field=field, method="set_expense_model")
+    stored = _stored_kinds(
+        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        segments,
+        ModelKind.EXPENSE,
+        month_zero=True,
+        method="set_expense_model",
+    )
     _field_refs.carry(
         conn,
         ModelKind.EXPENSE,
         name,
-        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        [start for start, _, _ in stored],
         method="set_expense_model",
+        given=len(segments),
     )
     conn.execute("DELETE FROM ExpenseModel WHERE exp_model_name = ?", (name,))
-    for segment, segment_key in sorted(
-        zip(segments, segment_keys, strict=True), key=lambda item: item[1]
-    ):
+    for _, segment_key, segment in stored:
         conn.execute(
             """
             INSERT INTO ExpenseModel (
@@ -593,10 +641,10 @@ def set_expense_model(
             (
                 name,
                 segment_key,
-                segment.fixed_monthly,
-                segment.variable_oil,
-                segment.variable_gas,
-                segment.variable_water,
+                _stored(segment.fixed_monthly, 2),
+                _stored(segment.variable_oil, 4),
+                _stored(segment.variable_gas, 4),
+                _stored(segment.variable_water, 4),
             ),
         )
     _warn_if_read_per_well(conn, ModelKind.EXPENSE, name, method="set_expense_model")
@@ -619,29 +667,40 @@ def set_tax_model(
     name: str,
     segments: list[TaxModelSegment],
 ) -> list[Change]:
-    """Replace a shared tax model."""
+    """Replace a shared tax model.
+
+    Rates are fractions from 0 to 0.5 (0.046 is 4.6%). A rate above 0.5 is
+    rejected because Obsidian would treat it as 5%. The model is saved the way
+    Obsidian saves it: a single-segment model as ``SIMPLE``, a ``SIMPLE``
+    segment among several with the date 2000-01-01, and rates rounded to four
+    decimals.
+    """
     reject_reserved_name(name, field="name", method="set_tax_model")
     _require_segments(segments, method="set_tax_model", delete_method="delete_tax_model")
-    segment_keys = [_tax_model_type(segment, method="set_tax_model") for segment in segments]
-    _require_unique_text(segment_keys, method="set_tax_model", label="model_type")
     for segment in segments:
-        validate_percentage(segment.sev_tax_oil, field="sev_tax_oil", method="set_tax_model")
-        validate_percentage(segment.sev_tax_gas, field="sev_tax_gas", method="set_tax_model")
-        validate_percentage(segment.sev_tax_ngl, field="sev_tax_ngl", method="set_tax_model")
-        validate_percentage(segment.ad_valorem_tax, field="ad_valorem_tax", method="set_tax_model")
+        _tax_model_type(segment, method="set_tax_model")
+        validate_tax_rate(segment.sev_tax_oil, field="sev_tax_oil", method="set_tax_model")
+        validate_tax_rate(segment.sev_tax_gas, field="sev_tax_gas", method="set_tax_model")
+        validate_tax_rate(segment.sev_tax_ngl, field="sev_tax_ngl", method="set_tax_model")
+        validate_tax_rate(segment.ad_valorem_tax, field="ad_valorem_tax", method="set_tax_model")
+    stored = _stored_kinds(
+        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        segments,
+        ModelKind.TAX,
+        month_zero=False,
+        method="set_tax_model",
+    )
     _field_refs.carry(
         conn,
         ModelKind.TAX,
         name,
-        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        [start for start, _, _ in stored],
         method="set_tax_model",
     )
     # The file's own spelling of the ad valorem column; never renamed here.
     ad_valorem_column = tax_ad_valorem_column(conn)
     conn.execute("DELETE FROM TaxModel WHERE tax_model_name = ?", (name,))
-    for segment, segment_key in sorted(
-        zip(segments, segment_keys, strict=True), key=lambda item: item[1]
-    ):
+    for _, segment_key, segment in stored:
         conn.execute(
             f"""
             INSERT INTO TaxModel (
@@ -652,10 +711,10 @@ def set_tax_model(
             (
                 name,
                 segment_key,
-                segment.sev_tax_oil,
-                segment.sev_tax_gas,
-                segment.sev_tax_ngl,
-                segment.ad_valorem_tax,
+                _stored_tax_rate(segment.sev_tax_oil),
+                _stored_tax_rate(segment.sev_tax_gas),
+                _stored_tax_rate(segment.sev_tax_ngl),
+                _stored_tax_rate(segment.ad_valorem_tax),
             ),
         )
     _warn_if_read_per_well(conn, ModelKind.TAX, name, method="set_tax_model")
@@ -680,18 +739,27 @@ def set_diff_model(
 
     Obsidian's DiffModel also carries a condensate differential, which this
     library does not expose. Because the write is a delete-and-reinsert, the
-    existing condensate values are carried across per ``start_date`` rather than
-    reset, so editing a model here leaves the condensate side as Obsidian set it.
+    existing condensate values are carried across per month rather than reset,
+    so editing a model here leaves the condensate side as Obsidian set it. A
+    new month takes the condensate differential already in effect in that
+    month, as adding a row in Obsidian's editor does; a new model gets
+    Obsidian's default, which leaves the price unchanged.
+
+    Differentials are monthly: each segment is saved on the first day of its
+    month, and only one segment is allowed per month. Values are rounded to
+    four decimals, as Obsidian saves them.
     """
     reject_reserved_name(name, field="name", method="set_diff_model")
     _require_segments(segments, method="set_diff_model", delete_method="delete_diff_model")
-    _require_unique_dates([segment.start_date for segment in segments], method="set_diff_model")
+    _require_one_per_month([segment.start_date for segment in segments], method="set_diff_model")
     for segment in segments:
         _require_enum(segment.oil_method, DiffType, method="set_diff_model", param="oil_method")
         _require_enum(segment.gas_method, DiffType, method="set_diff_model", param="gas_method")
         _require_enum(segment.ngl_method, DiffType, method="set_diff_model", param="ngl_method")
+        for field in ("oil_diff", "gas_diff", "ngl_diff"):
+            require_number(getattr(segment, field), field=field, method="set_diff_model")
     existing_condensate = {
-        str(row["start_date"]): (row["condensate_diff_method"], row["condensate_diff"])
+        _existing_month(row["start_date"]): (row["condensate_diff_method"], row["condensate_diff"])
         for row in conn.execute(
             """
             SELECT start_date, condensate_diff_method, condensate_diff
@@ -708,11 +776,9 @@ def set_diff_model(
         method="set_diff_model",
     )
     conn.execute("DELETE FROM DiffModel WHERE diff_model_name = ?", (name,))
-    for segment in sorted(segments, key=lambda item: item.start_date):
-        # A segment on a start_date the model did not have before gets the same
-        # defaults Obsidian's own schema applies to a new row.
-        condensate_method, condensate_diff = existing_condensate.get(
-            _as_date(segment.start_date).isoformat(), (DiffType.FRACTION.value, 0.0)
+    for segment in sorted(segments, key=lambda item: _as_date(item.start_date)):
+        condensate_method, condensate_diff = _condensate_in_effect(
+            existing_condensate, _month(segment.start_date).isoformat()
         )
         conn.execute(
             """
@@ -723,13 +789,13 @@ def set_diff_model(
             """,
             (
                 name,
-                _as_date(segment.start_date).isoformat(),
+                _month(segment.start_date).isoformat(),
                 segment.oil_method.value,
-                segment.oil_diff,
+                _stored(segment.oil_diff, 4),
                 segment.gas_method.value,
-                segment.gas_diff,
+                _stored(segment.gas_diff, 4),
                 segment.ngl_method.value,
-                segment.ngl_diff,
+                _stored(segment.ngl_diff, 4),
                 condensate_method,
                 condensate_diff,
             ),
@@ -764,6 +830,12 @@ def set_shrink_yield_model(
     """
     reject_reserved_name(name, field="name", method="set_shrink_yield_model")
     validate_percentage(gas_shrink_frac, field="gas_shrink_frac", method="set_shrink_yield_model")
+    validate_at_least_zero(
+        ngl_yield_bbl_mmscf,
+        field="ngl_yield_bbl_mmscf",
+        method="set_shrink_yield_model",
+        at_most=500.0,
+    )
     existing = conn.execute(
         "SELECT condensate_yield_bbl_mmscf FROM ShrinkYieldModel WHERE shrink_yield_model_name = ?",
         (name,),
@@ -778,7 +850,7 @@ def set_shrink_yield_model(
             condensate_yield_bbl_mmscf
         ) VALUES (?, ?, ?, ?)
         """,
-        (name, gas_shrink_frac, ngl_yield_bbl_mmscf, condensate_yield),
+        (name, _stored(gas_shrink_frac, 4), _stored(ngl_yield_bbl_mmscf, 5), condensate_yield),
     )
     _warn_if_read_per_well(conn, ModelKind.SHRINK_YIELD, name, method="set_shrink_yield_model")
     return [table_change(SHRINK_YIELD_MODEL, name)]
@@ -1006,14 +1078,20 @@ def set_well_models(
 def set_interest(
     conn: sqlite3.Connection, prop_ids: str | list[str], model: str, segments: list[InterestSegment]
 ) -> list[Change]:
-    """Replace an interest schedule for one model across one or more wells."""
+    """Replace an interest schedule for one model across one or more wells.
+
+    Interests are monthly: each segment is saved on the first day of its
+    month, and only one segment is allowed per month. The first time a model
+    name is used, every other well gets a 0% row for it, as in Obsidian. The
+    change history records only the wells in ``prop_ids``.
+    """
     reject_reserved_name(model, field="model", method="set_interest")
     _require_segments(segments, method="set_interest", delete_method="delete_interest")
     ids = _prop_id_list(prop_ids)
     for prop_id in ids:
         _require_well(conn, prop_id, method="set_interest")
     starts = [segment.start for segment in segments]
-    _require_unique_dates(starts, method="set_interest")
+    _require_one_per_month(starts, method="set_interest")
     # Interest columns hold percentages from 0 to 100, e.g. 75.0 for 75%.
     for segment in segments:
         validate_percent_0_100(segment.wi_pct, field="wi_pct", method="set_interest")
@@ -1031,18 +1109,18 @@ def set_interest(
         LOGGER.info("set_interest: gap-filled model %s for %d PropIDs", model, len(missing))
     for prop_id in ids:
         conn.execute("DELETE FROM Interest WHERE prop_id = ? AND model = ?", (prop_id, model))
-        for segment in sorted(segments, key=lambda item: item.start):
+        for segment in sorted(segments, key=lambda item: _as_date(item.start)):
             conn.execute(
                 "INSERT INTO Interest (prop_id, model, start, wi_pct, nri_pct) VALUES (?, ?, ?, ?, ?)",
                 (
                     prop_id,
                     model,
-                    _as_date(segment.start).isoformat(),
+                    _month(segment.start).isoformat(),
                     segment.wi_pct,
                     segment.nri_pct,
                 ),
             )
-    return [well_change(INTEREST, prop_id, model) for prop_id in (*ids, *missing)]
+    return [well_change(INTEREST, prop_id, model) for prop_id in ids]
 
 
 def delete_interest(
@@ -1533,7 +1611,50 @@ def _as_date(value: date) -> date:
     """A date with no time of day. A ``datetime`` (or a pandas ``Timestamp``)
     is a date too, and written as it is would store a time Obsidian and this
     library both refuse to read back."""
+    if not isinstance(value, date):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValidationError(f"a date is required; got {value!r} ({type(value).__name__})")
     return date(value.year, value.month, value.day)
+
+
+# Obsidian does not load a forecast segment that starts before this.
+_MIN_FORECAST_START = date(1950, 1, 1)
+
+
+def _curve_name(segment: ForecastSegment) -> str | None:
+    """The type curve a segment follows, or None for a decline segment.
+
+    None, NaN (an empty cell that has been through pandas) and a blank string
+    all mean no curve.
+    """
+    name = cast(object, segment.type_curve)
+    if name is None or (isinstance(name, float) and math.isnan(name)):
+        return None
+    if not isinstance(name, str):
+        raise ValidationError(
+            f"set_forecast: the segment starting {segment.start} has type_curve={name!r}; "
+            "a type curve is named by a string, and None means no curve"
+        )
+    return name if name.strip() else None
+
+
+def _is_incline(segment: ForecastSegment) -> bool:
+    """Whether a decline segment is an incline (a ramp up to the next segment's
+    rate): equal negative declines with a b-factor of 0, as Obsidian defines it."""
+    if _curve_name(segment) is not None:
+        return False
+    _, decline_init, b_factor, decline_min = _decline_numbers(segment)
+    return (
+        decline_init < 0.0 and abs(b_factor) < 1.0e-6 and abs(decline_min - decline_init) < 1.0e-6
+    )
+
+
+def _decline_numbers(segment: ForecastSegment) -> tuple[float, float, float, float]:
+    """A decline segment's rate_init, decline_init, b_factor and decline_min.
+    Only for a segment ``_require_segment_numbers`` has checked."""
+    return cast(
+        "tuple[float, float, float, float]",
+        (segment.rate_init, segment.decline_init, segment.b_factor, segment.decline_min),
+    )
 
 
 def _require_segment_numbers(segment: ForecastSegment) -> None:
@@ -1543,20 +1664,59 @@ def _require_segment_numbers(segment: ForecastSegment) -> None:
         raise ValidationError(
             f"set_forecast: a segment's start must be a date; got {segment.start!r}"
         )
-    if segment.type_curve:
+    at = f"set_forecast: the segment starting {segment.start}"
+    if _as_date(segment.start) < _MIN_FORECAST_START:
+        raise ValidationError(
+            f"{at} starts before {_MIN_FORECAST_START.year}; Obsidian does not load a forecast "
+            "segment that early"
+        )
+    if _curve_name(segment) is not None:
         return
     for name in ("rate_init", "decline_init", "b_factor", "decline_min"):
         value = getattr(segment, name)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-        ):
+        if not storable(value):
             raise ValidationError(
-                f"set_forecast: the segment starting {segment.start} has {name}={value!r}; a "
+                f"{at} has {name}={value!r}; a "
                 "decline segment needs a number there. (A row of forecasts() whose kind is "
                 "MONTHLY_VOLUMES is not a segment and cannot be written as one.)"
             )
+    # Reject values Obsidian would change on load. It clamps a b-factor to 0-5
+    # and caps a decline below 1, so the forecast it runs would not be the one
+    # written.
+    rate_init, decline_init, b_factor, decline_min = _decline_numbers(segment)
+    if rate_init < 0.0:
+        raise ValidationError(f"{at} has rate_init={rate_init!r}; a rate must be 0 or more")
+    if not 0.0 <= b_factor <= 5.0:
+        raise ValidationError(f"{at} has b_factor={b_factor!r}; it must be 0 to 5")
+    declines = f"decline_init={decline_init!r} and decline_min={decline_min!r}"
+    if decline_init >= 1.0 or decline_min >= 1.0:
+        raise ValidationError(
+            f"{at} has {declines}; a decline is an effective annual fraction below 1 (0.65 is 65%)"
+        )
+    if (decline_init < 0.0 or decline_min < 0.0) and not _is_incline(segment):
+        raise ValidationError(
+            f"{at} has {declines}; a negative decline is only valid for an incline "
+            "(decline_init equal to decline_min, both below 0, with b_factor 0)"
+        )
+
+
+def _stored_segment_numbers(segment: ForecastSegment) -> tuple[object, object, object, object]:
+    """Return the four numbers as saved in the Forecast table. A type-curve
+    segment saves none, as Obsidian does when a type curve is applied."""
+    if _curve_name(segment) is not None:
+        return (None, None, None, None)
+    rate_init, decline_init, b_factor, decline_min = _decline_numbers(segment)
+    if _is_incline(segment):
+        # One decline for both, so rounding can never split an incline into
+        # two different declines, which Obsidian would not read as an incline.
+        decline = _stored_decline(decline_init)
+        return (_stored(rate_init, 2), decline, 0.0, decline)
+    return (
+        _stored(rate_init, 2),
+        _stored_decline(decline_init),
+        _stored(b_factor, 2),
+        _stored_decline(decline_min),
+    )
 
 
 def _segment_start(age_months: int | None, effective_date: date | None) -> _field_refs.Start:
@@ -1654,19 +1814,120 @@ def _main_values(prop_id: str, fields: Mapping[str, object], *, method: str) -> 
     return tuple(values[column] for column in MAIN_COLUMNS)
 
 
+def _stored(value: float, decimals: int) -> float:
+    """Round a number the way Obsidian does when it saves: convert it to a
+    32-bit float, then round half away from zero to ``decimals`` places. A
+    library write then leaves the same number in the file as a save in Obsidian."""
+    narrow: float = struct.unpack("<f", struct.pack("<f", value))[0]
+    scale = 10.0**decimals
+    size = abs(narrow) * scale
+    whole = math.floor(size)
+    rounded = whole + 1.0 if size - whole >= 0.5 else whole
+    return math.copysign(rounded, narrow) / scale + 0.0
+
+
+def _stored_tax_rate(value: float) -> float:
+    """Round a tax rate the way Obsidian does. Before its save rounds to four
+    decimals, Obsidian rounds the rate once in 32-bit arithmetic
+    (``round(rate * 10000) / 10000``), which decides the exact half-way cases."""
+    product = _f32(_f32(value) * 10_000.0)
+    whole = math.floor(abs(product))
+    rounded = whole + 1.0 if abs(product) - whole >= 0.5 else whole
+    return _stored(_f32(math.copysign(rounded, product) / 10_000.0), 4)
+
+
+def _f32(value: float) -> float:
+    """The value as a 32-bit float holds it."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _condensate_in_effect(
+    existing: Mapping[str, tuple[object, object]], month: str
+) -> tuple[object, object]:
+    """The condensate differential a model's segment for ``month`` is stored with.
+
+    A month the model already has keeps its own. A new month takes the one in
+    effect then: the latest earlier month's, or the earliest month's when there
+    is none earlier. That is what adding a row in Obsidian's editor does, and
+    it never mixes dollar and fraction rows. A model with no rows gets
+    Obsidian's default: a fraction of 1.0, which leaves the price unchanged.
+    """
+    if month in existing:
+        return existing[month]
+    months = sorted(existing)
+    if not months:
+        return (DiffType.FRACTION.value, 1.0)
+    earlier = [known for known in months if known < month]
+    return existing[earlier[-1] if earlier else months[0]]
+
+
+def _stored_decline(value: float) -> float:
+    """Round a decline to four decimals. Like Obsidian, cap one that rounds to 1 at 0.9999."""
+    rounded = _stored(value, 4)
+    return 0.9999 if rounded >= 1.0 else rounded
+
+
+def _existing_month(value: object) -> str:
+    """Return an existing differential row's month, used to match its condensate values."""
+    parsed = parse_date(value)
+    return str(value) if parsed is None else parsed.replace(day=1).isoformat()
+
+
+def _month(value: date) -> date:
+    """Return the first day of the date's month. Obsidian keeps price,
+    differential and interest segments by month."""
+    day = _as_date(value)
+    return day.replace(day=1)
+
+
+def _require_one_per_month(values: list[date], *, method: str) -> None:
+    """Reject two segments in the same month; Obsidian allows one per month."""
+    months = [_month(value) for value in values]
+    for month in months:
+        if months.count(month) > 1:
+            raise ValidationError(
+                f"{method}: two segments start in {month:%Y-%m}; only one segment is allowed "
+                "per month (duplicate segment dates are not allowed)"
+            )
+
+
+def _stored_kinds(
+    starts: list[_field_refs.Start],
+    segments: Sequence[_Segment],
+    kind: ModelKind,
+    *,
+    month_zero: bool,
+    method: str,
+) -> list[tuple[_field_refs.Start, str, _Segment]]:
+    """Return an expense or tax model's segments as Obsidian saves them: in
+    Obsidian's order (dated, then aged), each with its kind text.
+
+    ``month_zero``: if an age-based model starts after month 0, add a month-0
+    copy of its first segment so the model covers the well's whole life.
+    Obsidian does this for expense models but not for tax models.
+    """
+    placed = sorted(zip(starts, segments, strict=True), key=lambda item: _field_refs.order(item[0]))
+    first_start, first_segment = placed[0]
+    if month_zero and _field_refs.is_aged(first_start) and first_start[1] != 0:
+        placed.insert(0, (_field_refs.aged_start(0), first_segment))
+    keys = _field_refs.segment_keys([start for start, _ in placed], kind)
+    for key in keys:
+        if keys.count(key) > 1:
+            simple_note = (
+                " (a SIMPLE segment in a model with several segments starts on 2000-01-01)"
+                if key == "DATEBASED(2000-01-01)"
+                else ""
+            )
+            raise ValidationError(
+                f"{method}: two segments start together ({key}){simple_note}; "
+                "duplicate model_type values are not allowed"
+            )
+    return [(start, key, segment) for (start, segment), key in zip(placed, keys, strict=True)]
+
+
 def _require_segments(segments: Sequence[object], *, method: str, delete_method: str) -> None:
     if not segments:
         raise ValidationError(f"{method}: segments cannot be empty; use {delete_method} to clear")
-
-
-def _require_unique_dates(values: list[date], *, method: str) -> None:
-    if len(values) != len(set(values)):
-        raise ValidationError(f"{method}: duplicate segment dates are not allowed")
-
-
-def _require_unique_text(values: list[str], *, method: str, label: str) -> None:
-    if len(values) != len(set(values)):
-        raise ValidationError(f"{method}: duplicate {label} values are not allowed")
 
 
 def _expense_model_type(segment: ExpenseModelSegment, *, method: str) -> str:
@@ -1705,6 +1966,14 @@ def _kind_model_type(
             raise ValidationError(f"{method}: AGE_BASED segments require age_months")
         if effective_date is not None:
             raise ValidationError(f"{method}: AGE_BASED segments reject effective_date")
+        if (
+            isinstance(age_months, bool)
+            or not isinstance(age_months, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not 0 <= age_months <= 65535
+        ):
+            raise ValidationError(
+                f"{method}: age_months must be a whole number from 0 to 65535; got {age_months!r}"
+            )
         return f"AGEBASED({age_months})"
     if effective_date is None:
         raise ValidationError(f"{method}: DATE_BASED segments require effective_date")

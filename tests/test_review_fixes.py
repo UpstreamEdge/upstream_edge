@@ -179,7 +179,7 @@ def test_a_row_of_stored_months_cannot_be_written_back_as_a_segment(tmp_path):
 
 def test_a_type_curve_segment_needs_no_numbers_of_its_own(tmp_path):
     path = make(tmp_path)
-    curve = ForecastSegment(date(2026, 1, 1), None, None, None, None, type_curve="TC")  # type: ignore[arg-type]
+    curve = ForecastSegment(date(2026, 1, 1), None, None, None, None, type_curve="TC")
     with Database.open(path, change_log=False) as db:
         db.set_forecast("P1", "MAIN", Phase.OIL, [curve])
         (row,) = db.forecasts("P1")
@@ -231,7 +231,7 @@ def expense(kind=ExpenseModelKind.SIMPLE, **start):
     return ExpenseModelSegment(kind, 2500.0, 4.0, 0.3, 1.0, **start)
 
 
-def test_two_differential_segments_in_one_month_are_refused_when_a_reference_is_at_stake(tmp_path):
+def test_two_differential_segments_in_one_month_are_refused_and_the_references_stay(tmp_path):
     """Obsidian keys a differential segment by its month, so the two would
     share one reference and the other would be lost."""
     path = make(tmp_path)
@@ -241,7 +241,7 @@ def test_two_differential_segments_in_one_month_are_refused_when_a_reference_is_
     ref(path, "Diff", "D2", "DATEBASED(2026-06-01)", "oil_diff", "B")
     before = field_refs(path)
     with Database.open(path) as db:
-        with pytest.raises(ValidationError, match="start together"):
+        with pytest.raises(ValidationError, match="two segments start in 2026-01"):
             db.set_diff_model("D2", [diff(date(2026, 1, 1)), diff(date(2026, 1, 15))])
         assert len(db.diff_models("D2")) == 2
     assert field_refs(path) == before
@@ -264,18 +264,24 @@ def test_a_simple_segment_beside_one_dated_2000_is_refused_the_same_way(tmp_path
     assert field_refs(path) == before
 
 
-def test_a_model_with_no_references_may_still_hold_two_segments_in_a_month(tmp_path):
+def test_two_segments_in_one_month_are_refused_without_references_too(tmp_path):
+    """Obsidian allows one segment per month for any model."""
     path = make(tmp_path)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        with Database.open(path) as db:
-            db.set_diff_model("D3", [diff(date(2026, 1, 1)), diff(date(2026, 1, 20))])
+    with Database.open(path) as db, pytest.raises(ValidationError, match="two segments start in"):
+        db.set_diff_model("D3", [diff(date(2026, 1, 1)), diff(date(2026, 1, 20))])
 
 
 def test_a_reference_shared_by_two_segments_of_one_month_is_listed_on_both(tmp_path):
+    """A file written before 1.4.0 (or by hand) can have two rows in one month;
+    they are read as-is."""
     path = make(tmp_path)
-    with Database.open(path, change_log=False) as db:
-        db.set_diff_model("D3", [diff(date(2026, 1, 1)), diff(date(2026, 1, 20))])
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.executemany(
+            "INSERT INTO DiffModel VALUES ('D3', ?, 'DOLLAR', -2.0, 'FRACTION', 0.9, 'FRACTION', 0.5, 'FRACTION', 1.0)",
+            [("2026-01-01",), ("2026-01-20",)],
+        )
+    conn.close()
     ref(path, "Diff", "D3", "DATEBASED(2026-01-01)", "oil_diff", "A")
     with Database.open(path) as db:
         assert [(r.segment, r.field, r.column) for r in db.model_field_refs(name="D3")] == [
@@ -441,13 +447,20 @@ def test_a_writer_that_fails_inside_a_transaction_takes_back_its_own_half(tmp_pa
     """The caller catches the error and carries on; what commits must be whole
     writes only."""
     path = make(tmp_path)
-    exec_sql(path, ["create unique index idx_Interest on Interest (prop_id, model, start)"])
-    bad = [InterestSegment("2026-01-01", 100.0, 75.0)]  # type: ignore[arg-type]
+    # P1's rows are replaced, then the insert for P2 fails.
+    exec_sql(
+        path,
+        [
+            "create trigger refuse_p2 before insert on Interest when new.prop_id = 'P2' "
+            "begin select raise(abort, 'refused'); end"
+        ],
+    )
+    segments = [InterestSegment(date(2026, 1, 1), 50.0, 40.0)]
     with Database.open(path, change_log=False) as db:
         with db.transaction():
             db.set_well_header("P1", lease="KEPT")
-            with pytest.raises(AttributeError):
-                db.set_interest(["P1", "P2"], "MAIN", bad)  # deletes, then fails on its insert
+            with pytest.raises(sqlite3.IntegrityError, match="refused"):
+                db.set_interest(["P1", "P2"], "MAIN", segments)
             db.set_well_header("P2", lease="ALSO KEPT")
         assert [(row.prop_id, row.wi_pct) for row in db.interest()] == [
             ("P1", 100.0),

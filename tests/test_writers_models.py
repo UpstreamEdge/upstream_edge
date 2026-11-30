@@ -84,7 +84,9 @@ def test_shared_model_writers_round_trip(tmp_path):
         db.set_shrink_yield_model("SY", gas_shrink_frac=0.12, ngl_yield_bbl_mmscf=45.0)
 
         assert db.expense_models("OPEX")[0].fixed_monthly == 2500.0
-        assert db.tax_models("TAX")[0].effective_date == date(2026, 1, 1)
+        # A single-segment model is saved as SIMPLE, as Obsidian saves it.
+        assert db.tax_models("TAX")[0].kind is TaxModelKind.SIMPLE
+        assert db.tax_models("TAX")[0].effective_date is None
         assert db.diff_models("DIFF")[0].oil_method is DiffType.DOLLAR
         assert db.shrink_yield_models("SY")[0].gas_shrink_frac == 0.12
 
@@ -221,6 +223,6 @@ def test_condensate_columns_survive_a_rewrite(tmp_path):
         conn.close()
 
     assert diffs["2026-01-01"] == ("DOLLAR", -3.25)  # carried, not wiped
-    assert diffs["2028-01-01"] == ("FRACTION", 0.0)  # new row, Obsidian's default
+    assert diffs["2028-01-01"] == ("FRACTION", 1.0)  # new month gets Obsidian's default
     assert "2027-01-01" not in diffs  # dropped segment really is gone
     assert shrink[0] == 12.5

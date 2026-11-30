@@ -76,7 +76,9 @@ Start = tuple[int, date | int]
 
 
 def dated_start(value: date) -> Start:
-    return (0, value)
+    """A dated segment's start. A ``datetime`` or pandas ``Timestamp`` is reduced
+    to its date, so a stored segment key never carries a time of day."""
+    return (0, date(value.year, value.month, value.day))
 
 
 def aged_start(months: int) -> Start:
@@ -89,7 +91,7 @@ def simple_start() -> Start:
 
 def month_start(value: date) -> Start:
     """A differential segment's start: Obsidian keys it by its month."""
-    return (0, value.replace(day=1))
+    return (0, date(value.year, value.month, 1))
 
 
 def table_exists(conn: sqlite3.Connection) -> bool:
@@ -171,13 +173,17 @@ def carry(
     new_starts: list[Start],
     *,
     method: str,
+    given: int | None = None,
 ) -> None:
     """Move a model's references onto the segments about to replace its own.
 
     Call before the model's rows are replaced. Each reference goes to the new
     segment in the same place, both sides ordered by start, which is what
-    Obsidian's own save through its API does. A replacement with a different
+    Obsidian's own save does. A replacement with a different
     number of segments has no "same place", so it is refused.
+
+    ``given`` is how many segments the caller passed, when the model is stored
+    with one more (an age-based expense model's month-0 copy).
     """
     if not table_exists(conn):
         return
@@ -204,10 +210,16 @@ def carry(
             f"{_field_out(str(row['field_name']))} (column {str(row['attr_column'])!r})"
             for row in live
         )
+        counted = f"this call has {len(new_keys)}"
+        if given is not None and given != len(new_keys):
+            counted = (
+                f"this call has {len(new_keys)}: the {given} you passed plus the month-0 copy "
+                "an age-based model gets when its first segment starts after month 0"
+            )
         raise ValidationError(
             f"{method}: the {kind.value} model {name!r} has per-well field references "
             f"({fields}), each tied to one of its {len(old_keys)} segments. Write it with "
-            f"{len(old_keys)} segments (this call has {len(new_keys)}), or remove the "
+            f"{len(old_keys)} segments ({counted}), or remove the "
             "references in Obsidian's model editor first."
         )
     if old_keys == new_keys:
@@ -285,6 +297,24 @@ def detach_column(conn: sqlite3.Connection, column: str) -> None:
     """Drop every reference to the attribute column; the models keep their stored numbers."""
     if table_exists(conn):
         conn.execute(f"DELETE FROM {TABLE} WHERE lower(attr_column) = lower(?)", (column,))
+
+
+def segment_keys(starts: list[Start], kind: ModelKind) -> list[str]:
+    """Return the kind text Obsidian saves for each segment, in the order given.
+
+    A single-segment model is ``SIMPLE`` whatever its start. In a model with
+    several segments, one with no age and no date is dated 2000-01-01.
+    """
+    return _keys(starts, kind)
+
+
+def order(start: Start) -> tuple[int, int]:
+    """Sort key for Obsidian's segment order: dated segments by date, then aged ones by age."""
+    return _order(start)
+
+
+def is_aged(start: Start) -> bool:
+    return bool(start[0])
 
 
 def _field_out(field: str) -> str:

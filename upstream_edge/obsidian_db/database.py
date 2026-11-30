@@ -463,9 +463,15 @@ class Database:
         """Return forecast rows as a pandas DataFrame.
 
         ``monthly_volumes`` is empty on a segment's row and holds the list of
-        volumes on a stored-volumes row.
+        volumes on a stored-volumes row. The four rate and decline columns are
+        always numeric. On a type-curve or stored-volumes row they are empty:
+        ``NaN`` here, where ``forecasts()`` gives ``None``.
         """
-        return _pandas.from_dataclass_rows(self.forecasts(prop_id, model), Forecast)
+        return _pandas.from_dataclass_rows(
+            self.forecasts(prop_id, model),
+            Forecast,
+            float_columns=("rate_init", "decline_init", "b_factor", "decline_min"),
+        )
 
     def price_models(self, name: str | None = None) -> list[PriceModel]:
         """Return price model segments, optionally filtered by name.
@@ -731,6 +737,10 @@ class Database:
         the name via ``set_scenario(scenario, forecast_model=model)``. One model
         name can hold curves for many wells, and a scenario applies that whole
         named set globally.
+
+        A decline segment is rounded on save: rate and b-factor to two
+        decimals, declines to four. A segment with a ``type_curve`` saves only
+        the curve name. Out-of-range values raise ``ValidationError``.
         """
         with self._write_context() as conn:
             self._changes.add(writers.set_forecast(conn, prop_id, model, phase, segments))
@@ -747,8 +757,8 @@ class Database:
 
         Without ``phase`` a forecast is deleted whole: its segments and any
         stored monthly volumes it starts with. With ``phase`` only that phase's
-        segments are deleted, and stored volumes are left in place with a
-        ``MonthlyVolumesWarning``.
+        segments and stored monthly volumes are deleted; the other phases are
+        kept.
         """
         with self._write_context() as conn:
             self._changes.add(writers.delete_forecast(conn, prop_id, model, phase, confirm=confirm))
@@ -760,6 +770,9 @@ class Database:
         A price model is applied globally to a scenario's wells via
         ``set_scenario(scenario, price_model=name)`` — there is no per-well price
         assignment.
+
+        Each segment is saved on the first day of its month, one segment per
+        month. Prices are rounded to five decimals.
         """
         with self._write_context() as conn:
             self._changes.add(writers.set_price_model(conn, name, segments))
@@ -770,7 +783,15 @@ class Database:
             self._changes.add(writers.delete_price_model(conn, name, confirm=confirm))
 
     def set_expense_model(self, name: str, segments: list[ExpenseModelSegment]) -> None:
-        """Replace a shared expense model."""
+        """Replace a shared expense model.
+
+        What you read back can differ from what you passed in. An age-based
+        model whose first segment starts after month 0 gets an extra month-0
+        copy of that segment. Otherwise a model with a single segment is saved
+        as ``SIMPLE``. With several segments, a ``SIMPLE`` one is saved as
+        ``DATE_BASED``, dated 2000-01-01. The fixed cost is rounded to two
+        decimals and the variable costs to four.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.set_expense_model(conn, name, segments))
 
@@ -780,7 +801,13 @@ class Database:
             self._changes.add(writers.delete_expense_model(conn, name, confirm=confirm))
 
     def set_tax_model(self, name: str, segments: list[TaxModelSegment]) -> None:
-        """Replace a shared tax model."""
+        """Replace a shared tax model.
+
+        Rates are fractions from 0 to 0.5 (0.046 is 4.6%), rounded to four
+        decimals. A model with a single segment is saved as ``SIMPLE``. With
+        several segments, a ``SIMPLE`` one is saved as ``DATE_BASED``, dated
+        2000-01-01.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.set_tax_model(conn, name, segments))
 
@@ -790,7 +817,11 @@ class Database:
             self._changes.add(writers.delete_tax_model(conn, name, confirm=confirm))
 
     def set_diff_model(self, name: str, segments: list[DiffModelSegment]) -> None:
-        """Replace a shared differential model."""
+        """Replace a shared differential model.
+
+        Each segment is saved on the first day of its month, one segment per
+        month. Values are rounded to four decimals.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.set_diff_model(conn, name, segments))
 
@@ -806,7 +837,11 @@ class Database:
         gas_shrink_frac: float,
         ngl_yield_bbl_mmscf: float,
     ) -> None:
-        """Replace a shared shrink/yield model."""
+        """Replace a shared shrink/yield model.
+
+        ``gas_shrink_frac`` is a fraction from 0 to 1, rounded to four
+        decimals. ``ngl_yield_bbl_mmscf`` is 0 to 500, rounded to five.
+        """
         with self._write_context() as conn:
             self._changes.add(
                 writers.set_shrink_yield_model(
@@ -909,7 +944,12 @@ class Database:
     def set_interest(
         self, prop_ids: str | list[str], model: str, segments: list[InterestSegment]
     ) -> None:
-        """Replace an interest schedule for one model across one or more wells."""
+        """Replace an interest schedule for one model across one or more wells.
+
+        ``wi_pct`` and ``nri_pct`` are percentages from 0 to 100. Each segment
+        is saved on the first day of its month, one segment per month. The
+        first time a model name is used, every other well gets a 0% row for it.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.set_interest(conn, prop_ids, model, segments))
 

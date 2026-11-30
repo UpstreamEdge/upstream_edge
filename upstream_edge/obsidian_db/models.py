@@ -134,8 +134,8 @@ class Forecast:
 
     - A decline segment carries its Arps numbers (``rate_init`` per day,
       ``decline_init``, ``b_factor``, ``decline_min``).
-    - A type-curve segment names the curve in ``type_curve`` and may have no
-      numbers of its own; the rate fields are then None.
+    - A type-curve segment names its curve in ``type_curve``. The type curve defines
+      the shape, so the rate fields are None.
     - Stored monthly volumes carry ``monthly_volumes``: one volume per calendar
       month from ``start`` (bbl for oil and water, Mcf for gas), with the rate
       fields None. A saved Spatial Forecasting run writes them. Obsidian uses
@@ -164,13 +164,18 @@ class Forecast:
 
 @dataclass(frozen=True, slots=True)
 class ForecastSegment:
-    """Input segment for a forecast."""
+    """Input segment for a forecast.
+
+    A decline segment needs all four numbers. If ``type_curve`` is set, the
+    segment follows that curve: pass None for the four numbers; they are not
+    saved and read back as None.
+    """
 
     start: date
-    rate_init: float
-    decline_init: float
-    b_factor: float
-    decline_min: float
+    rate_init: float | None
+    decline_init: float | None
+    b_factor: float | None
+    decline_min: float | None
     type_curve: str | None = None
 
 

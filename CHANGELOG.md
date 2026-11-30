@@ -3,6 +3,16 @@
 All notable changes to `upstream-edge` are documented in this file.
 
 
+## 1.4.0
+- Writers round numbers and save price, differential and interest segments
+  on the first day of the month, so a value can read back slightly different
+  from what you passed in. See "What you read back" in the README
+- Writers reject out-of-range values with `ValidationError`, such as a tax
+  rate above 0.5 or a forecast b-factor outside 0 to 5
+- Fix type-curve forecast segments reading `0.0` instead of `None` in the
+  rate and decline fields
+- Support Python 3.15
+
 ## 1.3.0
 - Writes now show in Obsidian's change history.
   `Database.open(path, user="...")` names who; `change_log=False` turns it off

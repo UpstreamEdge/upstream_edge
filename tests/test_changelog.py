@@ -407,19 +407,20 @@ def test_assignments_log_the_well_and_the_scenario(tmp_path):
     assert keys(path) == [("WellModels", "P1", "MAIN"), ("WellModels", "P2", "MAIN")]
 
 
-def test_an_interest_save_logs_each_well_and_the_wells_a_new_model_fills(tmp_path):
+def test_interest_save_logs_only_the_wells_named(tmp_path):
+    """Obsidian logs only the wells whose schedule was set. The 0% rows added
+    for the other wells are part of creating the model, not a change to those
+    wells."""
     path = make(tmp_path, wells=("P1", "P2", "P3"))
     segments = [InterestSegment(start=date(2026, 1, 1), wi_pct=50.0, nri_pct=40.0)]
     with Database.open(path) as db:
         db.set_interest("P1", "MAIN", segments)  # the model exists: one well
         assert keys(path) == [("Interest", "P1", "MAIN")]
         db.set_interest("P2", "FARMOUT", segments)  # a new model: every well gets a row
+        filled = {(i.prop_id, i.wi_pct) for i in db.interest(model="FARMOUT")}
 
-    assert keys(path)[1:] == [
-        ("Interest", "P2", "FARMOUT"),
-        ("Interest", "P1", "FARMOUT"),
-        ("Interest", "P3", "FARMOUT"),
-    ]
+    assert filled == {("P1", 0.0), ("P2", 50.0), ("P3", 0.0)}
+    assert keys(path)[1:] == [("Interest", "P2", "FARMOUT")]
 
 
 def test_an_interest_delete_logs_what_it_removed(tmp_path):

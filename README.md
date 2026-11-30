@@ -147,7 +147,7 @@ db.type_curves(name: str | None = None) -> list[TypeCurve]
 `forecasts()` returns a forecast as one list. A phase's forecast is its rows in order of `start`, and `row.kind` says what each row is:
 
 - `ForecastKind.DECLINE`: an Arps decline segment (`rate_init`, `decline_init`, `b_factor`, `decline_min`).
-- `ForecastKind.TYPE_CURVE`: a segment that follows the saved type curve named in `type_curve`.
+- `ForecastKind.TYPE_CURVE`: a segment that follows the saved type curve named in `type_curve`. The type curve defines the shape, so the rate fields are `None`.
 - `ForecastKind.MONTHLY_VOLUMES`: stored monthly volumes. `monthly_volumes` holds one volume per month from `start` (bbl for oil and water, Mcf for gas), and the rate fields are `None`. A saved Spatial Forecasting run writes these ahead of the segments. Obsidian uses them as they are for the months they cover, and the segments carry the forecast on after the last one.
 
 ```python
@@ -158,7 +158,7 @@ for row in db.forecasts("PROP_001", model="MAIN"):
         print(row.phase.value, "segment from", row.start, row.rate_init)
 ```
 
-The library does not write stored monthly volumes, and a `MONTHLY_VOLUMES` row is not a segment: `set_forecast` refuses a segment with no numbers. `set_forecast` on a phase that starts with stored months writes its segments and leaves the stored months as they are. A segment that starts after them is the ordinary case. One that starts earlier warns with `MonthlyVolumesWarning`, because Obsidian starts the phase at the first stored month and a segment has no effect until they end.
+The library does not write stored monthly volumes, and a `MONTHLY_VOLUMES` row is not a segment: `set_forecast` refuses a decline segment with no numbers. `set_forecast` on a phase that starts with stored months writes its segments and leaves the stored months as they are. A segment that starts after them is the ordinary case. One that starts earlier warns with `MonthlyVolumesWarning`, because Obsidian starts the phase at the first stored month and a segment has no effect until they end.
 
 `type_curves()` returns the saved type curves, one row per curve and phase; a forecast segment that follows one names it in `type_curve`. A `TypeCurve` builds up from `rate_start` to `rate_init` over `build_up_months`, declines at `decline_bridge` for `bridge_months`, then follows the Arps decline (`decline_init`, `b_factor`, `decline_min`, named as a forecast segment names them). Rates are per day at `normalization_lateral_length_ft`, which is `None` for a curve that is not normalized. `analog_apis` are the wells it was fitted to, and `fit_pxx`, `fit_kind` and `fit_forecasts_from` say how (all `None` where the file does not record it). The library does not write type curves.
 
@@ -335,7 +335,7 @@ db.delete_capex(prop_id: str | None = None, model: str | None = None,
                 *, confirm: bool = False) -> None
 ```
 
-`set_interest` writes the same schedule to every well in `prop_ids` (single string or list). The first time a model name is used, every other well gets a 0% row on it, so that no well is without one. Interest values are percentages from 0 to 100, e.g. 75.0 for 75%.
+`set_interest` writes the same schedule to every well in `prop_ids` (single string or list). The first time a model name is used, every other well gets a 0% row on it, so that no well is without one. Interest values are percentages from 0 to 100, e.g. 75.0 for 75%. Segments are saved on the first day of their month, and only one segment is allowed per month.
 
 Every well keeps an abandonment cost for each model, so there is no `delete_abandonment` — call `set_abandonment(prop_id, model, 0.0)` to clear it.
 
@@ -432,6 +432,16 @@ ExpenseModelSegment(kind=ExpenseModelKind.DATE_BASED,
 
 `SIMPLE` rejects both `age_months` and `effective_date`; `AGE_BASED` requires `age_months`; `DATE_BASED` requires `effective_date`. Same shape on `TaxModelSegment`.
 
+### What you read back
+
+A value can read back slightly different from what you passed in:
+
+- **Numbers are rounded** to between two and five decimals, depending on the field, and kept to about seven significant digits.
+- **Price, differential and interest segments are monthly.** Each is saved on the first day of its month, and only one segment is allowed per month. Forecast segments, capex lines and dated expense or tax segments keep their exact day.
+- **Expense and tax models cover a well's whole life.** A model with a single segment is saved as `SIMPLE`, whatever start you gave it. The one exception is an age-based expense model that starts after month 0: it gets an extra month-0 copy of its first segment. In a model with several segments, a `SIMPLE` segment reads back as `DATE_BASED`, dated 2000-01-01.
+
+Out-of-range values raise `ValidationError`, for example a tax rate above 0.5, a forecast b-factor outside 0 to 5, a decline of 1 or more, or a negative rate. The message names the limit.
+
 ### Exceptions
 
 All inherit from `ObsidianDbError`.
@@ -455,7 +465,7 @@ Two warnings (each a `UserWarning`) flag a write that will not do what it looks 
 ### Values and conventions
 
 - **Dates** use `datetime.date`. Monthly fields are keyed to the first of the month.
-- **Percentages** use two conventions: severance/ad-valorem tax rates and `gas_shrink_frac` are fractions in `[0, 1]` (`0.046` for 4.6%); interest `wi_pct` / `nri_pct` and a run settings' `federal_tax_rate_pct` run `0`–`100` (`75.0` for 75%). Out-of-range values raise `ValidationError`.
+- **Percentages** use two conventions: severance/ad-valorem tax rates are fractions in `[0, 0.5]` (`0.046` for 4.6%) and `gas_shrink_frac` is a fraction in `[0, 1]`; interest `wi_pct` / `nri_pct` and a run settings' `federal_tax_rate_pct` run `0`–`100` (`75.0` for 75%). Out-of-range values raise `ValidationError`.
 - **Volumes**: oil in barrels (`bbl`), gas in MSCF, water in barrels. Daily rates use `bopd` / `mcfd` / `bwpd`.
 - **Identifiers**: `PropID` is a plain string; `API10` is exactly ten digits.
 - **Enums** round-trip as their `.value` string.

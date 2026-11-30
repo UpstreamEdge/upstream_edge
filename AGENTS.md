@@ -35,9 +35,13 @@ Assigning a forecast or price model is two steps. `set_forecast(prop_id, model=.
 
 Expense and tax segment kinds drive adjacent fields: `AGE_BASED` requires `age_months`, `DATE_BASED` requires `effective_date`, and `SIMPLE` rejects both.
 
+Values can read back slightly different from what you passed in. Numbers are rounded (forecast rate and b-factor to two decimals, declines to four, prices to five). Price, differential and interest segments are saved on the first day of their month, one segment per month. An age-based expense model that starts after month 0 reads back with an extra month-0 copy of its first segment. Otherwise an expense or tax model with a single segment reads back as `SIMPLE`. In a model with several segments, a `SIMPLE` segment reads back as `DATE_BASED`, dated 2000-01-01. Don't expect read-back values to equal your input: report what you read back.
+
+Tax rates are fractions from 0 to 0.5 (0.046 for 4.6%). Never pass a percent: anything above 0.5 raises `ValidationError`. A forecast b-factor must be 0 to 5, a decline must be below 1 (0.65 for 65%), and a rate cannot be negative. A negative decline is only valid for an incline (`decline_init == decline_min`, both below 0, with `b_factor` 0), and an incline must be followed by a decline segment, not a type-curve segment.
+
 Monthly production dates must be the first day of the month.
 
-Forecast segments driven by a type curve carry the curve name in `type_curve` and have `None` for `rate_init`, `decline_init`, `b_factor`, and `decline_min`. Check `row.kind` when reading forecasts rather than assuming the rate fields are numbers.
+Forecast segments driven by a type curve carry the curve name in `type_curve` and have `None` for `rate_init`, `decline_init`, `b_factor`, and `decline_min`. Check `row.kind` when reading forecasts rather than assuming the rate fields are numbers. In `forecasts_df()` those fields are `NaN`, and a row is a type-curve segment when its `type_curve` column is not null. When you write a type-curve segment, `set_forecast` saves only the curve name and ignores the four numbers, so pass `None` for them.
 
 `Database.open()` never creates files; it raises `FileNotFoundError` when the path does not exist.
 

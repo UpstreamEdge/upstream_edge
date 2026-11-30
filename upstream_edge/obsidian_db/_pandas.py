@@ -12,12 +12,19 @@ from .exceptions import MissingDependencyError
 RowT = TypeVar("RowT")
 
 
-def from_dataclass_rows(rows: list[RowT], row_type: type[RowT]):
-    """Build a pandas DataFrame from dataclass rows."""
+def from_dataclass_rows(
+    rows: list[RowT], row_type: type[RowT], *, float_columns: tuple[str, ...] = ()
+):
+    """Build a pandas DataFrame from dataclass rows.
+
+    ``float_columns`` are made numeric whatever they hold: pandas gives a
+    column that is all None (or has no rows) the object dtype otherwise.
+    """
     pd = _pandas()
     columns = [field.name for field in fields(cast(Any, row_type))]
     data = [_row_dict(row, columns) for row in rows]
-    return pd.DataFrame(data, columns=columns)
+    frame = cast(Any, pd.DataFrame(data, columns=columns))
+    return frame.astype({name: "float64" for name in float_columns}) if float_columns else frame
 
 
 def from_mapping_rows(rows: Mapping[str, Mapping[str, object]]):
