@@ -31,12 +31,24 @@ from ._changelog import (
     well_change,
 )
 from ._sql import (
+    CAPEX_MODEL_NAMES,
+    DIFF_MODEL_NAMES,
+    EXPENSE_MODEL_NAMES,
+    FORECAST_MODEL_NAMES,
+    INTEREST_MODEL_NAMES,
+    PRICE_MODEL_NAMES,
+    RUN_SETTINGS_NAMES,
+    SCENARIO_NAMES,
+    SHRINK_YIELD_MODEL_NAMES,
+    TAX_MODEL_NAMES,
     parse_date,
     quote_identifier,
+    resolve_name,
     stored_monthly_volumes,
     tax_ad_valorem_column,
 )
 from ._validation import (
+    production_volume,
     reject_reserved_name,
     require_number,
     storable,
@@ -138,7 +150,6 @@ _WELL_TABLES: tuple[str, ...] = (
     "Completion",
     "Casing",
     "Perfs",
-    "PredictorAssignment",
     "WellAttributes",
     "DailyPressure",
     "ForecastVolumes",
@@ -249,10 +260,9 @@ def delete_well(conn: sqlite3.Connection, prop_id: str, *, confirm: bool) -> Non
 
     The per-well tables are Monthly, Daily, Forecast, WellModels, Interest,
     Capex, Abandonment, Survey, Reservoir, Completion, Casing, Perfs,
-    PredictorAssignment, WellAttributes, ForecastVolumes (a well's stored
-    monthly forecast volumes) and the other tables Obsidian keys by well. One the file
-    does not have (it was last saved by an older Obsidian) holds no rows for
-    the well and is skipped.
+    WellAttributes, DailyPressure and ForecastVolumes (a well's stored monthly
+    forecast volumes). One the file does not have (it was last saved by an
+    older Obsidian) holds no rows for the well and is skipped.
     """
     if not confirm:
         raise ValidationError("delete_well: confirm=True is required")
@@ -325,12 +335,28 @@ def set_well_header(
 
 
 def set_monthly_prod(conn: sqlite3.Connection, rows: list[MonthlyRow]) -> None:
-    """Upsert monthly production rows."""
+    """Upsert monthly production rows. A volume is any real number (a numpy
+    or pandas number too) or None; NaN is stored as an empty cell. Every row is
+    checked before the first is written."""
     if not rows:
         return
+    volumes: list[tuple[float | None, float | None, float | None]] = []
     for row in rows:
         _require_well(conn, row.prop_id, method="set_monthly_prod")
         validate_month(row.month, field="month", method="set_monthly_prod")
+        where = f"of {row.prop_id} {row.month.year:04d}-{row.month.month:02d}"
+        volumes.append(
+            (
+                production_volume(row.oil_bbl, what=f"oil_bbl {where}", method="set_monthly_prod"),
+                production_volume(
+                    row.gas_mscf, what=f"gas_mscf {where}", method="set_monthly_prod"
+                ),
+                production_volume(
+                    row.water_bbl, what=f"water_bbl {where}", method="set_monthly_prod"
+                ),
+            )
+        )
+    for row, (oil, gas, water) in zip(rows, volumes, strict=True):
         conn.execute(
             """
             INSERT INTO Monthly (prop_id, month, oil_monthly_bbl, gas_monthly_mscf, water_monthly_bbl)
@@ -345,9 +371,9 @@ def set_monthly_prod(conn: sqlite3.Connection, rows: list[MonthlyRow]) -> None:
             (
                 row.prop_id,
                 f"{row.month.year:04d}{row.month.month:02d}",
-                row.oil_bbl,
-                row.gas_mscf,
-                row.water_bbl,
+                oil,
+                gas,
+                water,
             ),
         )
     for prop_id in sorted({row.prop_id for row in rows}):
@@ -370,11 +396,25 @@ def set_monthly_prod(conn: sqlite3.Connection, rows: list[MonthlyRow]) -> None:
 
 
 def set_daily_prod(conn: sqlite3.Connection, rows: list[DailyRow]) -> None:
-    """Upsert daily production rows."""
+    """Upsert daily production rows. A rate is any real number (a numpy or
+    pandas number too) or None; NaN is stored as an empty cell. Every row is
+    checked before the first is written."""
     if not rows:
         return
+    rates: list[tuple[float | None, float | None, float | None]] = []
     for row in rows:
         _require_well(conn, row.prop_id, method="set_daily_prod")
+        where = f"of {row.prop_id} {_as_date(row.date).isoformat()}"
+        rates.append(
+            (
+                production_volume(row.oil_bopd, what=f"oil_bopd {where}", method="set_daily_prod"),
+                production_volume(row.gas_mcfd, what=f"gas_mcfd {where}", method="set_daily_prod"),
+                production_volume(
+                    row.water_bwpd, what=f"water_bwpd {where}", method="set_daily_prod"
+                ),
+            )
+        )
+    for row, (oil, gas, water) in zip(rows, rates, strict=True):
         conn.execute(
             """
             INSERT INTO Daily (prop_id, date, oil_bopd, gas_mcfd, water_bwpd)
@@ -387,9 +427,9 @@ def set_daily_prod(conn: sqlite3.Connection, rows: list[DailyRow]) -> None:
             (
                 row.prop_id,
                 _as_date(row.date).isoformat(),
-                row.oil_bopd,
-                row.gas_mcfd,
-                row.water_bwpd,
+                oil,
+                gas,
+                water,
             ),
         )
 
@@ -436,10 +476,12 @@ def set_forecast(
 
     Decline segments are rounded the way Obsidian saves them: rate and b-factor
     to two decimals, declines to four. For a segment with a ``type_curve``,
-    only the curve name is saved.
+    only the curve name is saved. An incline must have a decline segment after
+    it in the same phase; one that is the last segment is refused.
     """
     _require_enum(phase, Phase, method="set_forecast", param="phase")
     reject_reserved_name(model, field="model", method="set_forecast")
+    model = resolve_name(conn, model, FORECAST_MODEL_NAMES)
     _require_well(conn, prop_id, method="set_forecast")
     if not segments:
         raise ValidationError(
@@ -460,6 +502,13 @@ def set_forecast(
                 "type-curve segment. An incline ramps up to the next segment's rate_init, and a "
                 "type-curve segment has none; follow an incline with a decline segment."
             )
+    last = segments[-1]
+    if _is_incline(last):
+        raise ValidationError(
+            f"set_forecast: the incline starting {_as_date(last.start)} is the last "
+            f"{phase.value.lower()} segment. An incline ramps up to the next segment's rate_init, "
+            "and there is no next segment; add a decline segment after it."
+        )
     stored = _stored_volumes(conn, " WHERE prop_id = ? AND model = ?", [prop_id, model], phase)
     if stored:
         _, _, first, months = stored[0]
@@ -527,7 +576,7 @@ def delete_forecast(
         params.append(prop_id)
     if model is not None:
         clauses.append("model = ?")
-        params.append(model)
+        params.append(resolve_name(conn, model, FORECAST_MODEL_NAMES))
     forecast_where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     if phase is not None:
         changes = _clear_stored_phase(conn, forecast_where, params, phase)
@@ -562,6 +611,7 @@ def set_price_model(
     decimals, as Obsidian saves them.
     """
     reject_reserved_name(name, field="name", method="set_price_model")
+    name = resolve_name(conn, name, PRICE_MODEL_NAMES)
     _require_segments(segments, method="set_price_model", delete_method="delete_price_model")
     for segment in segments:
         for field in ("oil", "gas", "ngl"):
@@ -588,6 +638,7 @@ def delete_price_model(
     """Delete all segments for a price model."""
     if not confirm:
         raise ValidationError("delete_price_model: confirm=True is required")
+    name = resolve_name(conn, name, PRICE_MODEL_NAMES)
     deleted = conn.execute("DELETE FROM PriceModel WHERE price_model_name = ?", (name,)).rowcount
     return [table_change(PRICE_MODEL, name)] if deleted else []
 
@@ -610,13 +661,14 @@ def set_expense_model(
     - The fixed cost is rounded to two decimals, the variable costs to four.
     """
     reject_reserved_name(name, field="name", method="set_expense_model")
+    name = resolve_name(conn, name, EXPENSE_MODEL_NAMES)
     _require_segments(segments, method="set_expense_model", delete_method="delete_expense_model")
     for segment in segments:
         _expense_model_type(segment, method="set_expense_model")
         for field in ("fixed_monthly", "variable_oil", "variable_gas", "variable_water"):
             require_number(getattr(segment, field), field=field, method="set_expense_model")
     stored = _stored_kinds(
-        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        [_segment_start(segment.age_months, segment.start_date) for segment in segments],
         segments,
         ModelKind.EXPENSE,
         month_zero=True,
@@ -657,6 +709,7 @@ def delete_expense_model(
     """Delete a shared expense model."""
     if not confirm:
         raise ValidationError("delete_expense_model: confirm=True is required")
+    name = resolve_name(conn, name, EXPENSE_MODEL_NAMES)
     deleted = conn.execute("DELETE FROM ExpenseModel WHERE exp_model_name = ?", (name,)).rowcount
     _field_refs.delete_for_model(conn, ModelKind.EXPENSE, name)
     return [table_change(EXPENSE_MODEL, name)] if deleted else []
@@ -676,6 +729,7 @@ def set_tax_model(
     decimals.
     """
     reject_reserved_name(name, field="name", method="set_tax_model")
+    name = resolve_name(conn, name, TAX_MODEL_NAMES)
     _require_segments(segments, method="set_tax_model", delete_method="delete_tax_model")
     for segment in segments:
         _tax_model_type(segment, method="set_tax_model")
@@ -684,7 +738,7 @@ def set_tax_model(
         validate_tax_rate(segment.sev_tax_ngl, field="sev_tax_ngl", method="set_tax_model")
         validate_tax_rate(segment.ad_valorem_tax, field="ad_valorem_tax", method="set_tax_model")
     stored = _stored_kinds(
-        [_segment_start(segment.age_months, segment.effective_date) for segment in segments],
+        [_segment_start(segment.age_months, segment.start_date) for segment in segments],
         segments,
         ModelKind.TAX,
         month_zero=False,
@@ -725,6 +779,7 @@ def delete_tax_model(conn: sqlite3.Connection, name: str, *, confirm: bool = Fal
     """Delete a shared tax model."""
     if not confirm:
         raise ValidationError("delete_tax_model: confirm=True is required")
+    name = resolve_name(conn, name, TAX_MODEL_NAMES)
     deleted = conn.execute("DELETE FROM TaxModel WHERE tax_model_name = ?", (name,)).rowcount
     _field_refs.delete_for_model(conn, ModelKind.TAX, name)
     return [table_change(TAX_MODEL, name)] if deleted else []
@@ -750,6 +805,7 @@ def set_diff_model(
     four decimals, as Obsidian saves them.
     """
     reject_reserved_name(name, field="name", method="set_diff_model")
+    name = resolve_name(conn, name, DIFF_MODEL_NAMES)
     _require_segments(segments, method="set_diff_model", delete_method="delete_diff_model")
     _require_one_per_month([segment.start_date for segment in segments], method="set_diff_model")
     for segment in segments:
@@ -810,6 +866,7 @@ def delete_diff_model(
     """Delete a shared differential model."""
     if not confirm:
         raise ValidationError("delete_diff_model: confirm=True is required")
+    name = resolve_name(conn, name, DIFF_MODEL_NAMES)
     deleted = conn.execute("DELETE FROM DiffModel WHERE diff_model_name = ?", (name,)).rowcount
     _field_refs.delete_for_model(conn, ModelKind.DIFF, name)
     return [table_change(DIFF_MODEL, name)] if deleted else []
@@ -829,6 +886,7 @@ def set_shrink_yield_model(
     reset, so editing a model here leaves it as Obsidian set it.
     """
     reject_reserved_name(name, field="name", method="set_shrink_yield_model")
+    name = resolve_name(conn, name, SHRINK_YIELD_MODEL_NAMES)
     validate_percentage(gas_shrink_frac, field="gas_shrink_frac", method="set_shrink_yield_model")
     validate_at_least_zero(
         ngl_yield_bbl_mmscf,
@@ -862,6 +920,7 @@ def delete_shrink_yield_model(
     """Delete a shared shrink/yield model."""
     if not confirm:
         raise ValidationError("delete_shrink_yield_model: confirm=True is required")
+    name = resolve_name(conn, name, SHRINK_YIELD_MODEL_NAMES)
     deleted = conn.execute(
         "DELETE FROM ShrinkYieldModel WHERE shrink_yield_model_name = ?", (name,)
     ).rowcount
@@ -872,18 +931,21 @@ def delete_shrink_yield_model(
 def create_scenario(conn: sqlite3.Connection, name: str, *, copy_from: str | None = None) -> None:
     """Create a scenario, optionally copying another scenario's assignments."""
     reject_reserved_name(name, field="name", method="create_scenario")
+    # A name that matches a scenario but for its letter case is that scenario.
+    name = resolve_name(conn, name, SCENARIO_NAMES)
     if _exists(conn, "Scenario", "scenario", name):
         raise DuplicateError(f"create_scenario(name={name!r}): scenario already exists")
+    if copy_from is not None:
+        copy_from = resolve_name(conn, copy_from, SCENARIO_NAMES)
     if copy_from is None:
         conn.execute(
             "INSERT INTO Scenario (scenario, forecast_model_name, price_model_name) VALUES (?, '', '')",
             (name,),
         )
         return
-    # Copy every column the Scenario table actually has, not just the two this
-    # library exposes. Obsidian stores its per-scenario new-well defaults here
-    # (default_exp_model, default_wi, ...), and naming only the known columns
-    # silently dropped them from the copy.
+    # Copy every column the Scenario table has, not just the two this library
+    # exposes: Obsidian keeps its per-scenario new-well defaults there
+    # (default_exp_model, default_wi, ...).
     source_columns = [
         str(row["name"])
         for row in conn.execute("PRAGMA table_info(Scenario)").fetchall()
@@ -926,7 +988,9 @@ def create_scenario(conn: sqlite3.Connection, name: str, *, copy_from: str | Non
 
 def delete_scenario(conn: sqlite3.Connection, name: str, *, confirm: bool) -> None:
     """Delete a scenario and its WellModels assignments."""
-    if name == "MAIN":
+    typed = name
+    name = resolve_name(conn, name, SCENARIO_NAMES)
+    if "MAIN" in (typed, name):
         raise ValidationError("delete_scenario: the MAIN scenario cannot be deleted")
     if not confirm:
         raise ValidationError("delete_scenario: confirm=True is required")
@@ -955,6 +1019,11 @@ def set_scenario(
     """
     if forecast_model is None and price_model is None:
         raise ValidationError("set_scenario: at least one field must be specified")
+    name = resolve_name(conn, name, SCENARIO_NAMES)
+    if forecast_model is not None:
+        forecast_model = resolve_name(conn, forecast_model, FORECAST_MODEL_NAMES)
+    if price_model is not None:
+        price_model = resolve_name(conn, price_model, PRICE_MODEL_NAMES)
     if not _exists(conn, "Scenario", "scenario", name):
         raise ModelNotFoundError(
             "Scenario", name, f"set_scenario(name={name!r}): scenario not found"
@@ -973,6 +1042,11 @@ def set_scenario(
     conn.execute(f"UPDATE Scenario SET {', '.join(assignments)} WHERE scenario = ?", tuple(params))
 
 
+# The years an effective date is picked from: Obsidian's Economics ribbon
+# offers these, and its Local API takes no others.
+_EFFECTIVE_DATE_YEARS = (2000, 2040)
+
+
 def set_run_settings(
     conn: sqlite3.Connection, name: str, *, effective_date: date | None = None
 ) -> list[Change]:
@@ -984,6 +1058,13 @@ def set_run_settings(
     if effective_date is None:
         raise ValidationError("set_run_settings: at least one field must be specified")
     validate_month(effective_date, field="effective_date", method="set_run_settings")
+    first, last = _EFFECTIVE_DATE_YEARS
+    if not first <= effective_date.year <= last:
+        raise ValidationError(
+            f"set_run_settings: effective_date {effective_date.isoformat()} is outside "
+            f"{first}-01 to {last}-12, the years Obsidian's Economics ribbon offers"
+        )
+    name = resolve_name(conn, name, RUN_SETTINGS_NAMES)
     row = conn.execute(
         "SELECT effective_date FROM RunSettings WHERE settings_name = ?", (name,)
     ).fetchone()
@@ -1026,6 +1107,19 @@ def set_well_models(
                 "and as 'exp_model'"
             )
         expense_model = exp_model
+    scenario = resolve_name(conn, scenario, SCENARIO_NAMES)
+    if expense_model is not None:
+        expense_model = resolve_name(conn, expense_model, EXPENSE_MODEL_NAMES)
+    if capex_model is not None:
+        capex_model = resolve_name(conn, capex_model, CAPEX_MODEL_NAMES)
+    if diff_model is not None:
+        diff_model = resolve_name(conn, diff_model, DIFF_MODEL_NAMES)
+    if tax_model is not None:
+        tax_model = resolve_name(conn, tax_model, TAX_MODEL_NAMES)
+    if shrink_yield_model is not None:
+        shrink_yield_model = resolve_name(conn, shrink_yield_model, SHRINK_YIELD_MODEL_NAMES)
+    if interest_model is not None:
+        interest_model = resolve_name(conn, interest_model, INTEREST_MODEL_NAMES)
     updates = {
         "exp_model_name": expense_model,
         "capex_model_name": capex_model,
@@ -1086,6 +1180,7 @@ def set_interest(
     change history records only the wells in ``prop_ids``.
     """
     reject_reserved_name(model, field="model", method="set_interest")
+    model = resolve_name(conn, model, INTEREST_MODEL_NAMES)
     _require_segments(segments, method="set_interest", delete_method="delete_interest")
     ids = _prop_id_list(prop_ids)
     for prop_id in ids:
@@ -1142,7 +1237,7 @@ def delete_interest(
         params.extend(ids)
     if model is not None:
         clauses.append("model = ?")
-        params.append(model)
+        params.append(resolve_name(conn, model, INTEREST_MODEL_NAMES))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     changes = _keyed_changes(conn, INTEREST, "Interest", "model", where, params)
     conn.execute(f"DELETE FROM Interest{where}", tuple(params))
@@ -1154,6 +1249,7 @@ def set_capex(
 ) -> list[Change]:
     """Replace capex items for one PropID/model pair."""
     reject_reserved_name(model, field="model", method="set_capex")
+    model = resolve_name(conn, model, CAPEX_MODEL_NAMES)
     _require_well(conn, prop_id, method="set_capex")
     if not items:
         raise ValidationError("set_capex: items cannot be empty; use delete_capex to clear")
@@ -1172,7 +1268,7 @@ def set_capex(
                 model,
                 _as_date(item.date).isoformat(),
                 item.job_type.value,
-                item.cost_gross,
+                _stored(item.cost_gross, 2),
                 item.description,
             ),
         )
@@ -1197,7 +1293,7 @@ def delete_capex(
         params.append(prop_id)
     if model is not None:
         clauses.append("model = ?")
-        params.append(model)
+        params.append(resolve_name(conn, model, CAPEX_MODEL_NAMES))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     changes = _keyed_changes(conn, CAPEX, "Capex", "model", where, params)
     conn.execute(f"DELETE FROM Capex{where}", tuple(params))
@@ -1213,6 +1309,7 @@ def set_abandonment(
     to clear it rather than removing the row.
     """
     reject_reserved_name(model, field="model", method="set_abandonment")
+    model = resolve_name(conn, model, CAPEX_MODEL_NAMES)
     _require_well(conn, prop_id, method="set_abandonment")
     require_number(cost_gross, field="cost_gross", method="set_abandonment")
     conn.execute("DELETE FROM Abandonment WHERE prop_id = ? AND model = ?", (prop_id, model))
@@ -1619,6 +1716,14 @@ def _as_date(value: date) -> date:
 # Obsidian does not load a forecast segment that starts before this.
 _MIN_FORECAST_START = date(1950, 1, 1)
 
+# The largest rate a segment takes, a day: no well produces it, and a rate near
+# the top of Obsidian's numbers gives no volumes at all (the app's limit too).
+_MAX_RATE_PER_DAY = 10_000_000.0
+
+# The lowest decline an incline takes: -100 (-10,000%), the Forecast editor's.
+# An incline ramps to the next segment's rate, so a lower one changes nothing.
+_MIN_INCLINE_DECLINE = -100.0
+
 
 def _curve_name(segment: ForecastSegment) -> str | None:
     """The type curve a segment follows, or None for a decline segment.
@@ -1686,6 +1791,10 @@ def _require_segment_numbers(segment: ForecastSegment) -> None:
     rate_init, decline_init, b_factor, decline_min = _decline_numbers(segment)
     if rate_init < 0.0:
         raise ValidationError(f"{at} has rate_init={rate_init!r}; a rate must be 0 or more")
+    if rate_init > _MAX_RATE_PER_DAY:
+        raise ValidationError(
+            f"{at} has rate_init={rate_init!r}; a rate is at most {_MAX_RATE_PER_DAY:,.0f} a day"
+        )
     if not 0.0 <= b_factor <= 5.0:
         raise ValidationError(f"{at} has b_factor={b_factor!r}; it must be 0 to 5")
     declines = f"decline_init={decline_init!r} and decline_min={decline_min!r}"
@@ -1697,6 +1806,11 @@ def _require_segment_numbers(segment: ForecastSegment) -> None:
         raise ValidationError(
             f"{at} has {declines}; a negative decline is only valid for an incline "
             "(decline_init equal to decline_min, both below 0, with b_factor 0)"
+        )
+    if min(decline_init, decline_min) < _MIN_INCLINE_DECLINE:
+        raise ValidationError(
+            f"{at} has {declines}; an incline's decline is at least "
+            f"{_MIN_INCLINE_DECLINE:g} (-10,000%)"
         )
 
 
@@ -1719,12 +1833,12 @@ def _stored_segment_numbers(segment: ForecastSegment) -> tuple[object, object, o
     )
 
 
-def _segment_start(age_months: int | None, effective_date: date | None) -> _field_refs.Start:
+def _segment_start(age_months: int | None, start_date: date | None) -> _field_refs.Start:
     """When an expense or tax segment starts, for matching its field references."""
     if age_months is not None:
         return _field_refs.aged_start(age_months)
-    if effective_date is not None:
-        return _field_refs.dated_start(effective_date)
+    if start_date is not None:
+        return _field_refs.dated_start(start_date)
     return _field_refs.simple_start()
 
 
@@ -1815,8 +1929,8 @@ def _main_values(prop_id: str, fields: Mapping[str, object], *, method: str) -> 
 
 
 def _stored(value: float, decimals: int) -> float:
-    """Round a number the way Obsidian does when it saves: convert it to a
-    32-bit float, then round half away from zero to ``decimals`` places. A
+    """Round a number the way Obsidian does when it saves: take the value
+    Obsidian holds, then round half away from zero to ``decimals`` places. A
     library write then leaves the same number in the file as a save in Obsidian."""
     narrow: float = struct.unpack("<f", struct.pack("<f", value))[0]
     scale = 10.0**decimals
@@ -1828,16 +1942,16 @@ def _stored(value: float, decimals: int) -> float:
 
 def _stored_tax_rate(value: float) -> float:
     """Round a tax rate the way Obsidian does. Before its save rounds to four
-    decimals, Obsidian rounds the rate once in 32-bit arithmetic
+    decimals, Obsidian rounds the rate once at the precision it holds
     (``round(rate * 10000) / 10000``), which decides the exact half-way cases."""
-    product = _f32(_f32(value) * 10_000.0)
+    product = _as_stored(_as_stored(value) * 10_000.0)
     whole = math.floor(abs(product))
     rounded = whole + 1.0 if abs(product) - whole >= 0.5 else whole
-    return _stored(_f32(math.copysign(rounded, product) / 10_000.0), 4)
+    return _stored(_as_stored(math.copysign(rounded, product) / 10_000.0), 4)
 
 
-def _f32(value: float) -> float:
-    """The value as a 32-bit float holds it."""
+def _as_stored(value: float) -> float:
+    """The value as Obsidian holds it."""
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
@@ -1935,7 +2049,7 @@ def _expense_model_type(segment: ExpenseModelSegment, *, method: str) -> str:
     return _kind_model_type(
         kind=segment.kind,
         age_months=segment.age_months,
-        effective_date=segment.effective_date,
+        start_date=segment.start_date,
         method=method,
     )
 
@@ -1945,7 +2059,7 @@ def _tax_model_type(segment: TaxModelSegment, *, method: str) -> str:
     return _kind_model_type(
         kind=segment.kind,
         age_months=segment.age_months,
-        effective_date=segment.effective_date,
+        start_date=segment.start_date,
         method=method,
     )
 
@@ -1954,18 +2068,18 @@ def _kind_model_type(
     *,
     kind: ExpenseModelKind | TaxModelKind,
     age_months: int | None,
-    effective_date: date | None,
+    start_date: date | None,
     method: str,
 ) -> str:
     if kind.value == ExpenseModelKind.SIMPLE.value:
-        if age_months is not None or effective_date is not None:
-            raise ValidationError(f"{method}: SIMPLE segments reject age_months and effective_date")
+        if age_months is not None or start_date is not None:
+            raise ValidationError(f"{method}: SIMPLE segments reject age_months and start_date")
         return "SIMPLE"
     if kind.value == ExpenseModelKind.AGE_BASED.value:
         if age_months is None:
             raise ValidationError(f"{method}: AGE_BASED segments require age_months")
-        if effective_date is not None:
-            raise ValidationError(f"{method}: AGE_BASED segments reject effective_date")
+        if start_date is not None:
+            raise ValidationError(f"{method}: AGE_BASED segments reject start_date")
         if (
             isinstance(age_months, bool)
             or not isinstance(age_months, int)  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -1975,11 +2089,11 @@ def _kind_model_type(
                 f"{method}: age_months must be a whole number from 0 to 65535; got {age_months!r}"
             )
         return f"AGEBASED({age_months})"
-    if effective_date is None:
-        raise ValidationError(f"{method}: DATE_BASED segments require effective_date")
+    if start_date is None:
+        raise ValidationError(f"{method}: DATE_BASED segments require start_date")
     if age_months is not None:
         raise ValidationError(f"{method}: DATE_BASED segments reject age_months")
-    return f"DATEBASED({_as_date(effective_date).isoformat()})"
+    return f"DATEBASED({_as_date(start_date).isoformat()})"
 
 
 def _well_attribute_columns(conn: sqlite3.Connection) -> set[str]:

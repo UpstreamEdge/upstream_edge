@@ -1,5 +1,4 @@
-"""Regression tests for defects an independent review found before 1.3.0:
-forecasts, per-well field references, and what the well writers accept."""
+"""Forecasts, per-well field references, and what the well writers accept."""
 
 from __future__ import annotations
 
@@ -50,7 +49,7 @@ def blob(*values: float) -> bytes:
 def make(tmp_path):
     """Scenario MAIN, the seeded models (OPEX, TAX, DIFF, SY), wells P1 and P2,
     with the forecast index and the side tables a current file has."""
-    path = tmp_path / "review.obsdb"
+    path = tmp_path / "field.obsdb"
     create_scenario_schema(path)
     seed_models(path)
     create_bookkeeping_schema(path)
@@ -250,15 +249,15 @@ def test_two_differential_segments_in_one_month_are_refused_and_the_references_s
 def test_a_simple_segment_beside_one_dated_2000_is_refused_the_same_way(tmp_path):
     path = make(tmp_path)
     dated = [
-        expense(ExpenseModelKind.DATE_BASED, effective_date=date(2025, 1, 1)),
-        expense(ExpenseModelKind.DATE_BASED, effective_date=date(2026, 1, 1)),
+        expense(ExpenseModelKind.DATE_BASED, start_date=date(2025, 1, 1)),
+        expense(ExpenseModelKind.DATE_BASED, start_date=date(2026, 1, 1)),
     ]
     with Database.open(path, change_log=False) as db:
         db.set_expense_model("E2", dated)
     ref(path, "Expense", "E2", "DATEBASED(2025-01-01)", "fixed_monthly", "A")
     ref(path, "Expense", "E2", "DATEBASED(2026-01-01)", "fixed_monthly", "B")
     before = field_refs(path)
-    clash = [expense(), expense(ExpenseModelKind.DATE_BASED, effective_date=date(2000, 1, 1))]
+    clash = [expense(), expense(ExpenseModelKind.DATE_BASED, start_date=date(2000, 1, 1))]
     with Database.open(path) as db, pytest.raises(ValidationError, match="start together"):
         db.set_expense_model("E2", clash)
     assert field_refs(path) == before

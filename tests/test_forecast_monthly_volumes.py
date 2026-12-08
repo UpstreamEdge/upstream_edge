@@ -39,7 +39,7 @@ CURVE = ForecastSegment(
 
 
 def blob(*values: float) -> bytes:
-    """One phase's months as Obsidian stores them: little-endian 32-bit floats."""
+    """One phase's months as Obsidian stores them."""
     return struct.pack(f"<{len(values)}f", *values)
 
 

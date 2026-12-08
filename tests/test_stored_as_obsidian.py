@@ -67,7 +67,7 @@ def rows(path, sql, *args):
         conn.close()
 
 
-def f32(value: float) -> float:
+def as_stored(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
@@ -97,13 +97,13 @@ def test_numbers_round_half_away_from_zero(value, decimals, stored):
     assert str(_stored(value, decimals)) != "-0.0"
 
 
-def test_rounding_uses_the_32_bit_value():
-    """Rounding uses the 32-bit value Obsidian holds. As a 32-bit float 8.345
-    is slightly above the half and rounds up; 1.005 is slightly below it and
+def test_rounding_uses_the_value_obsidian_holds():
+    """Rounding uses the value Obsidian holds. As Obsidian holds it, 8.345 is
+    slightly above the half and rounds up; 1.005 is slightly below it and
     rounds down."""
-    assert f32(8.345) > 8.345
+    assert as_stored(8.345) > 8.345
     assert _stored(8.345, 2) == 8.35
-    assert f32(1.005) < 1.005
+    assert as_stored(1.005) < 1.005
     assert _stored(1.005, 2) == 1.0
 
 
@@ -118,8 +118,7 @@ TOO_LARGE = [1e39, -1e39, 10**40, 10**400]
 
 @pytest.mark.parametrize("value", TOO_LARGE)
 def test_number_too_large_is_rejected_by_every_writer(tmp_path, value):
-    """Obsidian holds a number as a 32-bit float, so anything larger would
-    become infinity there."""
+    """A number larger than Obsidian can store is refused by every writer."""
     path = make(tmp_path)
     day = date(2026, 1, 1)
     writes = [
@@ -203,6 +202,8 @@ def test_forecast_segment_already_rounded_is_saved_unchanged(tmp_path):
         ({"decline_init": 1.0}, "below 1"),
         ({"decline_min": 1.2}, "below 1"),
         ({"rate_init": -10.0}, "0 or more"),
+        ({"rate_init": 10_000_000.5}, "at most 10,000,000 a day"),
+        ({"rate_init": 3e38}, "at most 10,000,000 a day"),
         ({"decline_init": -0.4, "decline_min": 0.06}, "incline"),
         ({"decline_init": -0.4, "decline_min": -0.4, "b_factor": 1.1}, "incline"),
         ({"decline_init": 0.5, "decline_min": -0.1}, "incline"),
@@ -223,8 +224,8 @@ def test_forecast_values_obsidian_would_misread_are_rejected(tmp_path, changes, 
         {"b_factor": 0.0},
         {"b_factor": 5.0},
         {"rate_init": 0.0},
+        {"rate_init": 10_000_000.0},
         {"decline_init": 0.05, "decline_min": 0.2},  # a terminal decline above the initial one
-        {"decline_init": -0.4, "decline_min": -0.4, "b_factor": 0.0},  # an incline
         {"decline_init": 0.9999},
     ],
 )
@@ -396,7 +397,7 @@ AGED, DATED, SIMPLE = (
     [
         # A single-segment model is SIMPLE, whatever its start.
         ([expense()], [("SIMPLE", 9000.0)]),
-        ([expense(DATED, effective_date=date(2026, 5, 20))], [("SIMPLE", 9000.0)]),
+        ([expense(DATED, start_date=date(2026, 5, 20))], [("SIMPLE", 9000.0)]),
         ([expense(AGED, age_months=0)], [("SIMPLE", 9000.0)]),
         # An age-based model gets a month-0 copy of its first segment.
         ([expense(AGED, age_months=12)], [("AGEBASED(0)", 9000.0), ("AGEBASED(12)", 9000.0)]),
@@ -410,7 +411,7 @@ AGED, DATED, SIMPLE = (
         ),
         # In a model with several segments, a SIMPLE one is dated 2000-01-01.
         (
-            [expense(), expense(DATED, 7000.0, effective_date=date(2030, 1, 1))],
+            [expense(), expense(DATED, 7000.0, start_date=date(2030, 1, 1))],
             [("DATEBASED(2000-01-01)", 9000.0), ("DATEBASED(2030-01-01)", 7000.0)],
         ),
         # A dated segment comes first, so no month-0 copy is added.
@@ -419,14 +420,14 @@ AGED, DATED, SIMPLE = (
             [("DATEBASED(2000-01-01)", 9000.0), ("AGEBASED(24)", 7000.0)],
         ),
         (
-            [expense(AGED, age_months=6), expense(DATED, 7000.0, effective_date=date(2030, 1, 1))],
+            [expense(AGED, age_months=6), expense(DATED, 7000.0, start_date=date(2030, 1, 1))],
             [("DATEBASED(2030-01-01)", 7000.0), ("AGEBASED(6)", 9000.0)],
         ),
         # A dated segment keeps its day.
         (
             [
-                expense(DATED, effective_date=date(2026, 5, 20)),
-                expense(DATED, 7000.0, effective_date=date(2030, 1, 1)),
+                expense(DATED, start_date=date(2026, 5, 20)),
+                expense(DATED, 7000.0, start_date=date(2030, 1, 1)),
             ],
             [("DATEBASED(2026-05-20)", 9000.0), ("DATEBASED(2030-01-01)", 7000.0)],
         ),
@@ -460,11 +461,11 @@ def test_expense_numbers_are_rounded_to_two_and_four_decimals(tmp_path):
 
 def test_simple_segment_next_to_one_dated_2000_is_rejected(tmp_path):
     path = make(tmp_path)
-    clash = [expense(), expense(DATED, effective_date=date(2000, 1, 1))]
+    clash = [expense(), expense(DATED, start_date=date(2000, 1, 1))]
     with Database.open(path) as db, pytest.raises(ValidationError, match="start together"):
         db.set_expense_model("LOE", clash)
     with Database.open(path) as db, pytest.raises(ValidationError, match="start together"):
-        db.set_tax_model("SEV", [tax(), tax(DATED_TAX, effective_date=date(2000, 1, 1))])
+        db.set_tax_model("SEV", [tax(), tax(DATED_TAX, start_date=date(2000, 1, 1))])
     assert rows(path, "select count(*) from ExpenseModel where exp_model_name = 'LOE'") == [(0,)]
 
 
@@ -512,7 +513,7 @@ def tax(kind=TaxModelKind.SIMPLE, **changes) -> TaxModelSegment:
         "sev_tax_ngl": 0.07,
         "ad_valorem_tax": 0.02,
     }
-    start = {key: changes.pop(key) for key in ("age_months", "effective_date") if key in changes}
+    start = {key: changes.pop(key) for key in ("age_months", "start_date") if key in changes}
     return TaxModelSegment(kind, **{**values, **changes}, **start)
 
 
@@ -538,20 +539,20 @@ def test_tax_rate_of_one_half_is_accepted_and_rates_round_to_four_decimals(tmp_p
 @pytest.mark.parametrize(
     ("segments", "stored"),
     [
-        ([tax(DATED_TAX, effective_date=date(2026, 3, 17))], ["SIMPLE"]),
+        ([tax(DATED_TAX, start_date=date(2026, 3, 17))], ["SIMPLE"]),
         ([tax(AGED_TAX, age_months=12)], ["SIMPLE"]),  # tax models get no month-0 copy
         (
             [tax(AGED_TAX, age_months=12), tax(AGED_TAX, age_months=36)],
             ["AGEBASED(12)", "AGEBASED(36)"],
         ),
         (
-            [tax(), tax(DATED_TAX, effective_date=date(2030, 1, 1))],
+            [tax(), tax(DATED_TAX, start_date=date(2030, 1, 1))],
             ["DATEBASED(2000-01-01)", "DATEBASED(2030-01-01)"],
         ),
         (
             [
-                tax(DATED_TAX, effective_date=date(2030, 1, 1)),
-                tax(DATED_TAX, effective_date=date(2026, 3, 17)),
+                tax(DATED_TAX, start_date=date(2030, 1, 1)),
+                tax(DATED_TAX, start_date=date(2026, 3, 17)),
             ],
             ["DATEBASED(2026-03-17)", "DATEBASED(2030-01-01)"],
         ),
@@ -585,6 +586,43 @@ def test_negative_ngl_yield_is_rejected_and_shrink_yield_values_are_rounded(
         path,
         "select gas_shrink_frac, ngl_yield_bbl_mmscf from ShrinkYieldModel where shrink_yield_model_name = 'PLANT'",
     ) == [(0.8765, 61.34568)]
+
+
+# ── capex ────────────────────────────────────────────────────────────────────
+
+
+def test_capex_cost_is_saved_to_the_cent(tmp_path):
+    path = make(tmp_path)
+    items = [
+        CapexItem(date(2027, 1, 1), CapexJobType.DRILLING, 1234.56),
+        CapexItem(date(2027, 2, 1), CapexJobType.COMPLETIONS, 99.999),
+        CapexItem(date(2027, 3, 1), CapexJobType.FACILITIES, 0.125),
+        CapexItem(date(2027, 4, 1), CapexJobType.OTHER, 4_100_000.5),
+    ]
+    with Database.open(path) as db:
+        db.set_capex("P1", "MAIN", items)
+    assert rows(
+        path, "select cost_gross from Capex where prop_id = 'P1' and model = 'MAIN' order by date"
+    ) == [(1234.56,), (100.0,), (0.13,), (4_100_000.5,)]
+
+
+def test_a_capex_cost_in_the_millions_keeps_what_obsidian_holds(tmp_path):
+    """A large cost is saved to about seven significant digits, as Obsidian
+    saves it, so the library and the app leave the same number in the file."""
+    path = make(tmp_path)
+    items = [
+        CapexItem(date(2027, 1, 1), CapexJobType.DRILLING, 250_000.55),
+        CapexItem(date(2027, 2, 1), CapexJobType.DRILLING, 3_200_000.17),
+        CapexItem(date(2027, 3, 1), CapexJobType.DRILLING, 8_123_456.78),
+    ]
+    with Database.open(path) as db:
+        db.set_capex("P1", "MAIN", items)
+        read = [line.cost_gross for line in db.capex(model="MAIN") if line.prop_id == "P1"]
+    held = [250_000.55, 3_200_000.25, 8_123_457.0]
+    assert read == held
+    assert rows(
+        path, "select cost_gross from Capex where prop_id = 'P1' and model = 'MAIN' order by date"
+    ) == [(cost,) for cost in held]
 
 
 # ── interests ────────────────────────────────────────────────────────────────
@@ -656,11 +694,11 @@ def test_blank_model_name_is_rejected_by_every_writer(tmp_path, name):
     assert {table: rows(path, f"select count(*) from {table}") for table in before} == before
 
 
-def test_name_with_trailing_space_is_accepted(tmp_path):
+def test_name_with_trailing_space_is_accepted_and_stored_without_it(tmp_path):
     path = make(tmp_path)
     with Database.open(path) as db:
         db.set_price_model("DECK ", [PriceModelSegment(date(2026, 1, 1), 70.0, 3.0, 20.0)])
-        assert [p.name for p in db.price_models("DECK ")] == ["DECK "]
+        assert [p.name for p in db.price_models("DECK ")] == ["DECK"]
 
 
 # ── input types ──────────────────────────────────────────────────────────────
@@ -675,10 +713,10 @@ def test_datetime_starts_are_saved_as_plain_dates(tmp_path):
     with Database.open(path) as db:
         db.set_expense_model(
             "LOE",
-            [expense(DATED, effective_date=first), expense(DATED, 7000.0, effective_date=second)],
+            [expense(DATED, start_date=first), expense(DATED, 7000.0, start_date=second)],
         )
         db.set_tax_model(
-            "SEV", [tax(DATED_TAX, effective_date=first), tax(DATED_TAX, effective_date=second)]
+            "SEV", [tax(DATED_TAX, start_date=first), tax(DATED_TAX, start_date=second)]
         )
     stored = [("DATEBASED(2026-01-01)",), ("DATEBASED(2027-01-01)",)]
     assert rows(path, "select model_type from ExpenseModel where exp_model_name = 'LOE'") == stored
@@ -691,8 +729,8 @@ def test_field_references_survive_datetime_starts(tmp_path):
         db.set_expense_model(
             "LOE",
             [
-                expense(DATED, effective_date=date(2026, 1, 1)),
-                expense(DATED, 7000.0, effective_date=date(2027, 1, 1)),
+                expense(DATED, start_date=date(2026, 1, 1)),
+                expense(DATED, 7000.0, start_date=date(2027, 1, 1)),
             ],
         )
         db.set_diff_model("BASIS", [diff(date(2026, 1, 1)), diff(date(2027, 1, 1))])
@@ -707,8 +745,8 @@ def test_field_references_survive_datetime_starts(tmp_path):
         db.set_expense_model(
             "LOE",
             [
-                expense(DATED, effective_date=datetime(2026, 2, 1)),
-                expense(DATED, 7000.0, effective_date=datetime(2027, 2, 1, 12)),
+                expense(DATED, start_date=datetime(2026, 2, 1)),
+                expense(DATED, 7000.0, start_date=datetime(2027, 2, 1, 12)),
             ],
         )
         db.set_diff_model("BASIS", [diff(datetime(2026, 2, 1)), diff(datetime(2027, 2, 14, 9))])
@@ -851,6 +889,23 @@ def test_a_type_curve_name_must_be_text(tmp_path, name):
         db.set_forecast("P1", "MAIN", Phase.OIL, [segment(type_curve=name)])
 
 
+@pytest.mark.parametrize(("decline", "accepted"), [(-100.0, True), (-100.5, False), (-1e30, False)])
+def test_an_incline_is_held_to_the_forecast_editors_floor(tmp_path, decline, accepted):
+    """An incline's decline is at least -100 (-10,000%), the Forecast editor's
+    lowest: it ramps to the next segment's rate, so a lower one changes nothing."""
+    path = make(tmp_path)
+    incline = segment(rate_init=50.0, decline_init=decline, decline_min=decline, b_factor=0.0)
+    after = segment(start=date(2028, 1, 1))
+    with Database.open(path) as db:
+        if accepted:
+            db.set_forecast("P1", "MAIN", Phase.OIL, [incline, after])
+            assert [f.decline_init for f in db.forecasts("P1", "MAIN")] == [decline, 0.7]
+        else:
+            with pytest.raises(ValidationError, match=r"at least -100 \(-10,000%\)"):
+                db.set_forecast("P1", "MAIN", Phase.OIL, [incline, after])
+            assert db.forecasts("P1", "MAIN") == []
+
+
 def test_an_incline_followed_by_a_type_curve_is_rejected(tmp_path):
     """An incline ramps up to the next segment's rate, and a type-curve
     segment has none, so the ramp would run to zero."""
@@ -865,6 +920,111 @@ def test_an_incline_followed_by_a_type_curve_is_rejected(tmp_path):
         assert len(db.forecasts("P1", "MAIN")) == 2
 
 
+INCLINE = {"rate_init": 100.0, "decline_init": -0.5, "decline_min": -0.5, "b_factor": 0.0}
+
+
+def test_a_lone_incline_is_rejected(tmp_path):
+    """An incline ramps up to the next segment's rate. With no segment after
+    it, Obsidian would run it as a 10% decline."""
+    path = make(tmp_path)
+    with Database.open(path) as db:
+        with pytest.raises(ValidationError, match="is the last oil segment") as refused:
+            db.set_forecast("P1", "MAIN", Phase.OIL, [segment(**INCLINE)])
+        assert "2027-01-01" in str(refused.value)
+        assert "add a decline segment after it" in str(refused.value)
+    assert rows(path, "select count(*) from Forecast") == [(0,)]
+
+
+def test_an_incline_as_the_last_of_several_segments_is_rejected(tmp_path):
+    path = make(tmp_path)
+    decline = segment()
+    middle = segment(start=date(2027, 7, 1), **INCLINE)
+    last = segment(start=date(2028, 1, 1), **INCLINE)
+    with Database.open(path) as db:
+        db.set_forecast("P1", "MAIN", Phase.OIL, [decline])
+        for segments in ([decline, last], [decline, middle, last], [last, decline]):
+            with pytest.raises(ValidationError, match="is the last oil segment") as refused:
+                db.set_forecast("P1", "MAIN", Phase.OIL, segments)
+            assert "2028-01-01" in str(refused.value), "the last by start date, in any order"
+        assert [(f.start, f.rate_init) for f in db.forecasts("P1", "MAIN")] == [
+            (date(2027, 1, 1), 400.0)
+        ], "nothing was replaced"
+
+
+def test_an_incline_followed_by_a_decline_segment_is_accepted(tmp_path):
+    path = make(tmp_path)
+    incline = segment(**INCLINE)
+    with Database.open(path) as db:
+        # Passed last, but it starts first: the order of start dates decides.
+        db.set_forecast("P1", "MAIN", Phase.OIL, [segment(start=date(2027, 7, 1)), incline])
+        assert [
+            (f.start, f.kind, f.rate_init, f.decline_init, f.b_factor, f.decline_min)
+            for f in db.forecasts("P1", "MAIN")
+        ] == [
+            (date(2027, 1, 1), ForecastKind.DECLINE, 100.0, -0.5, 0.0, -0.5),
+            (date(2027, 7, 1), ForecastKind.DECLINE, 400.0, 0.7, 1.1, 0.06),
+        ]
+    assert rows(
+        path, "select start, rate_init, decline_init, b_factor, decline_min from Forecast"
+    ) == [
+        ("2027-01-01", 100.0, -0.5, 0.0, -0.5),
+        ("2027-07-01", 400.0, 0.7, 1.1, 0.06),
+    ]
+
+
+@pytest.mark.parametrize("phase", list(Phase))
+def test_an_incline_needs_a_later_segment_of_its_own_phase(tmp_path, phase):
+    """A later segment of another phase, or of another forecast model or well,
+    is not the segment an incline ramps up to."""
+    path = make(tmp_path)
+    later = segment(start=date(2027, 7, 1))
+    with Database.open(path) as db:
+        for other in Phase:
+            if other is not phase:
+                db.set_forecast("P1", "MAIN", other, [later])
+        db.set_forecast("P1", "OTHER", phase, [later])
+        db.set_forecast("P2", "MAIN", phase, [later])
+        with pytest.raises(ValidationError, match=f"is the last {phase.value.lower()} segment"):
+            db.set_forecast("P1", "MAIN", phase, [segment(**INCLINE)])
+        assert {f.phase for f in db.forecasts("P1", "MAIN")} == set(Phase) - {phase}, (
+            "the other phases are as they were"
+        )
+        db.set_forecast("P1", "MAIN", phase, [segment(**INCLINE), later])
+        assert len([f for f in db.forecasts("P1", "MAIN") if f.phase is phase]) == 2
+
+
+def test_a_file_that_already_holds_a_lone_incline_still_reads(tmp_path):
+    """The rule is on what the library writes. A lone incline already in a
+    file reads as it is stored, and can be replaced or deleted."""
+    path = make(tmp_path)
+    exec_sql(
+        path,
+        [
+            "insert into Forecast (prop_id, model, phase, start, type_curve, rate_init, "
+            "decline_init, b_factor, decline_min) "
+            "values ('P1', 'MAIN', 'OIL', '2027-01-01', NULL, 100.0, -0.5, 0.0, -0.5)"
+        ],
+    )
+    with Database.open(path) as db:
+        (row,) = db.forecasts("P1", "MAIN")
+        assert (row.start, row.kind, row.phase) == (
+            date(2027, 1, 1),
+            ForecastKind.DECLINE,
+            Phase.OIL,
+        )
+        assert (row.rate_init, row.decline_init, row.b_factor, row.decline_min) == (
+            100.0,
+            -0.5,
+            0.0,
+            -0.5,
+        )
+        db.set_forecast("P1", "MAIN", Phase.GAS, [segment()])
+        assert len(db.forecasts("P1", "MAIN")) == 2, "another phase is written beside it"
+        later = segment(start=date(2027, 7, 1))
+        db.set_forecast("P1", "MAIN", Phase.OIL, [segment(**INCLINE), later])
+        assert len(db.forecasts("P1", "MAIN")) == 3
+
+
 def test_an_incline_is_stored_with_one_decline(tmp_path):
     """Two declines that differ only past the fourth decimal are one incline;
     rounding each on its own would store two different declines, which
@@ -872,10 +1032,11 @@ def test_an_incline_is_stored_with_one_decline(tmp_path):
     path = make(tmp_path)
     incline = segment(decline_init=-0.12345, decline_min=-0.1234495, b_factor=0.0)
     with Database.open(path) as db:
-        db.set_forecast("P1", "MAIN", Phase.OIL, [incline])
-    assert rows(path, "select decline_init, b_factor, decline_min from Forecast") == [
-        (-0.1235, 0.0, -0.1235)
-    ]
+        db.set_forecast("P1", "MAIN", Phase.OIL, [incline, segment(start=date(2027, 7, 1))])
+    assert rows(
+        path,
+        "select decline_init, b_factor, decline_min from Forecast where start = '2027-01-01'",
+    ) == [(-0.1235, 0.0, -0.1235)]
 
 
 @pytest.mark.parametrize("model", [None, "", "   ", "\t", "A<>B", 5])
@@ -974,7 +1135,7 @@ def test_one_age_based_expense_segment_after_month_0_is_stored_as_two(tmp_path):
 def test_the_segment_count_error_explains_the_month_0_copy(tmp_path):
     path = make(tmp_path)
     with Database.open(path, change_log=False) as db:
-        db.set_expense_model("LOE", [expense(DATED, effective_date=date(2026, 1, 1))])
+        db.set_expense_model("LOE", [expense(DATED, start_date=date(2026, 1, 1))])
     exec_sql(
         path,
         [
@@ -1120,7 +1281,7 @@ def test_an_ngl_yield_that_is_negative_or_not_a_number_is_rejected(tmp_path, bad
         db.set_shrink_yield_model("SY", gas_shrink_frac=0.9, ngl_yield_bbl_mmscf=bad)
 
 
-@pytest.mark.parametrize("start", [{"age_months": 12}, {"effective_date": date(2026, 1, 1)}])
+@pytest.mark.parametrize("start", [{"age_months": 12}, {"start_date": date(2026, 1, 1)}])
 def test_a_simple_tax_segment_with_a_start_is_rejected(tmp_path, start):
     path = make(tmp_path)
     with Database.open(path) as db, pytest.raises(ValidationError, match="SIMPLE segments reject"):

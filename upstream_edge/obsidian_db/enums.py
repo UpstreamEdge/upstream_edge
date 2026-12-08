@@ -22,11 +22,24 @@ class RsvCat(StrEnum):
 
 
 class Phase(StrEnum):
-    """Production phase for forecasts."""
+    """Production phase for forecasts.
+
+    A phase is read in any letter case (``Phase("oil")`` is ``Phase.OIL``), as
+    the running Obsidian reads one, and is always written in upper case.
+    """
 
     OIL = "OIL"
     GAS = "GAS"
     WATER = "WATER"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "Phase | None":
+        if isinstance(value, str):
+            upper = value.upper()
+            for member in cls:
+                if member.value == upper:
+                    return member
+        return None
 
 
 class ForecastKind(StrEnum):

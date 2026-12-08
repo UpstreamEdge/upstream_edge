@@ -500,3 +500,103 @@ def test_geology_writers_validate_empty_inputs_and_confirm(tmp_path):
             db.delete_reservoir_data()
         with pytest.raises(ValidationError, match="confirm=True"):
             db.delete_completion("P1")
+
+
+def _stored(db_path, table: str) -> list[tuple]:
+    """Each stored production row with the SQLite type of its three volumes."""
+    columns = {
+        "Monthly": ("month", "oil_monthly_bbl", "gas_monthly_mscf", "water_monthly_bbl"),
+        "Daily": ("date", "oil_bopd", "gas_mcfd", "water_bwpd"),
+    }[table]
+    key, oil, gas, water = columns
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(
+            f"select {key}, typeof({oil}), {oil}, typeof({gas}), {gas}, typeof({water}), {water} "
+            f"from {table} order by {key}"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def test_production_volumes_of_any_number_type_are_stored_as_numbers(tmp_path):
+    """A volume out of pandas is a numpy number. A numpy integer (`df.astype(int)`,
+    an integer CSV column) was stored as its raw bytes, a BLOB: Obsidian read that
+    month as nothing and this library's own reader raised on the well. Every real
+    number is stored as a number, whatever its type; NaN and None are an empty cell."""
+    numpy = pytest.importorskip("numpy")
+    db_path = tmp_path / "numbers.obsdb"
+    create_core_schema(db_path)
+
+    with Database.open(db_path) as db:
+        db.add_well("P1", rsv_cat=RsvCat.PDP)
+        db.set_monthly_prod(
+            [
+                MonthlyRow("P1", date(2024, 1, 1), numpy.int64(8468), numpy.float64(20.5), 3),
+                MonthlyRow("P1", date(2024, 2, 1), numpy.int32(7), numpy.float32(0.5), None),
+                MonthlyRow("P1", date(2024, 3, 1), float("nan"), numpy.nan, numpy.uint16(9)),
+            ]
+        )
+        db.set_daily_prod(
+            [
+                DailyRow("P1", date(2024, 1, 1), numpy.int64(280), numpy.float64(700.25), 90),
+                DailyRow("P1", date(2024, 1, 2), None, float("nan"), numpy.int8(4)),
+            ]
+        )
+        monthly, daily = db.production_monthly("P1"), db.production_daily("P1")
+
+    assert _stored(db_path, "Monthly") == [
+        ("202401", "real", 8468.0, "real", 20.5, "real", 3.0),
+        ("202402", "real", 7.0, "real", 0.5, "null", None),
+        ("202403", "null", None, "null", None, "real", 9.0),
+    ]
+    assert [(row.oil_bbl, row.gas_mscf, row.water_bbl) for row in monthly] == [
+        (8468.0, 20.5, 3.0),
+        (7.0, 0.5, None),
+        (None, None, 9.0),
+    ]
+    assert [kinds[1::2] for kinds in _stored(db_path, "Daily")] == [
+        ("real", "real", "real"),
+        ("null", "null", "real"),
+    ]
+    assert [(row.oil_bopd, row.gas_mcfd, row.water_bwpd) for row in daily] == [
+        (280.0, 700.25, 90.0),
+        (None, None, 4.0),
+    ]
+
+
+@pytest.mark.parametrize("bad", ["8468", True, b"\x14!", [1.0], object()])
+def test_a_production_volume_that_is_not_a_number_is_refused_by_name(tmp_path, bad):
+    """Text was stored as text and a boolean as 1, with nothing said. Each is
+    refused, naming the well, the month or day and the field, and the call writes
+    none of its rows."""
+    db_path = tmp_path / "refused.obsdb"
+    create_core_schema(db_path)
+
+    with Database.open(db_path) as db:
+        db.add_well("P1", rsv_cat=RsvCat.PDP)
+        good = MonthlyRow("P1", date(2024, 1, 1), 10.0, 20.0, 30.0)
+        with pytest.raises(ValidationError, match="set_monthly_prod: gas_mscf of P1 2024-02"):
+            db.set_monthly_prod([good, MonthlyRow("P1", date(2024, 2, 1), 1.0, bad, 3.0)])
+        assert db.production_monthly("P1") == []
+        with pytest.raises(ValidationError, match="set_daily_prod: water_bwpd of P1 2024-02-03"):
+            db.set_daily_prod(
+                [
+                    DailyRow("P1", date(2024, 2, 2), 1.0, 2.0, 3.0),
+                    DailyRow("P1", date(2024, 2, 3), 1.0, 2.0, bad),
+                ]
+            )
+        assert db.production_daily("P1") == []
+
+
+def test_a_numpy_boolean_or_a_number_too_large_to_be_a_float_is_refused(tmp_path):
+    numpy = pytest.importorskip("numpy")
+    db_path = tmp_path / "refused_numpy.obsdb"
+    create_core_schema(db_path)
+
+    with Database.open(db_path) as db:
+        db.add_well("P1", rsv_cat=RsvCat.PDP)
+        for bad in (numpy.bool_(True), 10**400, numpy.datetime64("2024-01-01")):
+            with pytest.raises(ValidationError, match="set_monthly_prod: oil_bbl of P1 2024-01"):
+                db.set_monthly_prod([MonthlyRow("P1", date(2024, 1, 1), bad, 2.0, 3.0)])
+        assert db.production_monthly("P1") == []

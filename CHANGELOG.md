@@ -3,6 +3,34 @@
 All notable changes to `upstream-edge` are documented in this file.
 
 
+## 1.5.0
+- New `upstream_edge.obsidian_api`: drive the running Obsidian from Python.
+  Run economics (with a price deck sent per run), auto-forecasts and type
+  curves, reschedule undeveloped wells, select wells, and read or change
+  forecasts and econ models in the database it has open. Turn on *Local API
+  for scripts and AI agents* in Obsidian's Settings window. See "The running
+  Obsidian" in the README
+- Expense and tax segments name their date `start_date`, as price and
+  differential segments do. `effective_date` still works in code; DataFrame
+  columns carry the new name
+- Model, scenario and run settings names ignore letter case and outer
+  spaces: `main` is `MAIN`
+- `Phase` is read in any letter case: `Phase("oil")` is `Phase.OIL`
+- Writers check what Obsidian checks: an incline needs a segment after it,
+  rates go up to 10,000,000 a day, inclines down to -100, and effective
+  dates run from 2000-01 to 2040-12
+- `set_capex` saves each cost to the cent
+- `set_monthly_prod` and `set_daily_prod` take numpy and pandas numbers
+  directly and store `NaN` as an empty cell
+- `expense_models` and `tax_models` list age-based segments in Obsidian's
+  order
+- A transaction reports the SQLite error that ended it, and a locked
+  database inside a write raises `DatabaseLockedError`
+- `AGENTS.md` now covers both packages and ships at `upstream_edge/AGENTS.md`
+- `*_df` readers are typed `pandas.DataFrame`, with text columns as `object`
+  and `None` on every pandas. `MissingDependencyError` is also an
+  `ImportError`
+
 ## 1.4.0
 - Writers round numbers and save price, differential and interest segments
   on the first day of the month, so a value can read back slightly different

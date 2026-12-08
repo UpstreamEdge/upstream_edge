@@ -311,7 +311,7 @@ def test_a_header_value_that_does_not_change_logs_nothing(tmp_path):
     with Database.open(path) as db:
         db.set_well_header("P1", lease="SMITH", tvd_ft=9800, spud=date(2024, 3, 1), field=None)
         assert keys(path) == []
-        db.set_well_header("P1", lease="SMITH", operator="ACME", rsv_cat=RsvCat.PDNP)
+        db.set_well_header("P1", lease="SMITH", operator="ALPHA", rsv_cat=RsvCat.PDNP)
 
     assert keys(path) == [("Main", "P1", "operator"), ("Main", "P1", "rsv_cat")]
 
@@ -671,3 +671,20 @@ def test_a_log_the_library_cannot_write_to_does_not_fail_the_save(tmp_path):
         assert len(db.forecasts()) == 2
 
     assert len(last_modified(path)) == 1
+
+
+def test_a_change_log_error_that_ends_the_transaction_is_raised(tmp_path):
+    # SQLite ends the transaction by itself after some errors (a full disk, an
+    # I/O error). The write is then lost too, so that error reaches the caller,
+    # never "cannot commit - no transaction is active".
+    path = make(tmp_path)
+    with Database.open(path) as db:
+        conn = db._ensure_open()  # pyright: ignore[reportPrivateUsage]
+        conn.execute(
+            "CREATE TEMP TRIGGER full_disk BEFORE INSERT ON main.ChangeLog "
+            "BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END"
+        )
+        with pytest.raises(sqlite3.Error, match="disk is full"):
+            db.set_forecast("P1", "MAIN", Phase.OIL, [SEGMENT])
+        assert db.forecasts("P1", "MAIN") == []
+    assert change_log(path) == []

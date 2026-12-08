@@ -1,8 +1,7 @@
 """TaxModel's ad valorem column under either spelling.
 
-Obsidian has always written `ad_valorum_tax`. A later version will write the
-correct `ad_valorem_tax`; the library reads and writes whichever a file has,
-and never renames it.
+A file spells the column `ad_valorum_tax` or `ad_valorem_tax`; the library
+reads and writes whichever a file has, and never renames it.
 """
 
 from __future__ import annotations

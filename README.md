@@ -5,16 +5,18 @@
 [![License](https://img.shields.io/pypi/l/upstream-edge.svg)](https://github.com/UpstreamEdge/upstream_edge/blob/main/LICENSE)
 [![CI](https://github.com/UpstreamEdge/upstream_edge/actions/workflows/ci.yml/badge.svg)](https://github.com/UpstreamEdge/upstream_edge/actions/workflows/ci.yml)
 
-A Python library for working with Obsidian databases — the SQLite files behind Upstream Edge's reserves and production forecasting application.  See [UpstreamEdge.com](https://UpstreamEdge.com) for more information.
+A Python library for Obsidian, Upstream Edge's oil and gas reserves software: decline curve and type curve forecasting, price decks and cash flow economics. It reads and writes Obsidian databases (the SQLite `.obsdb` files behind the application) and drives the running Obsidian from scripts and AI agents through its Local API. See [UpstreamEdge.com](https://UpstreamEdge.com) for more information.
 
 If you've wanted to script a custom Obsidian integration with your data sources, batch-update price decks, pull production into a DataFrame, or build economic models automatically, this is the library to make it happen.
 
+It has two parts. `upstream_edge.obsidian_db` reads and writes a database file, and most of this page is about it. `upstream_edge.obsidian_api` drives Obsidian while it runs: economics, auto-forecasts, selections and model changes in the database an engineer has open. See [The running Obsidian](#the-running-obsidian).
+
 - **No build tools or compilers.** `pip install upstream-edge` and you're done.
 - **Pandas if you want it.** Every reader has a `_df` sibling that returns a DataFrame. Skip the install and the library never touches pandas.
-- **Won't quietly break your database.** Writes that touch more than one table run in a transaction, bad inputs raise clear errors instead of corrupting state, and every delete requires an explicit `confirm=True`.
+- **Won't quietly break your database.** Writes that touch more than one table run in a transaction, bad inputs raise clear errors instead of corrupting state, and every delete in `obsidian_db` requires an explicit `confirm=True`.
 - **Plays well with AI assistants.** Claude, Cursor, Copilot, and the like can read the library's structured types and docstrings and write working scripts on your behalf.
 
-> **Using an AI assistant?** Point it at [`AGENTS.md`](AGENTS.md) before it writes any code. It's a one-read orientation doc — domain glossary, do's and don'ts, common pitfalls, and an FAQ — built specifically for agents driving this library.
+> **Using an AI assistant?** Point it at [`AGENTS.md`](https://github.com/UpstreamEdge/upstream_edge/blob/main/AGENTS.md) before it writes any code. It's a one-read orientation doc — domain glossary, do's and don'ts, common pitfalls, and an FAQ — built specifically for agents driving this library.
 
 ---
 
@@ -90,6 +92,7 @@ If you haven't worked with an Obsidian database before, this is the vocabulary:
 - **Model assignment has two tiers.** **Forecast** and **price** models are *scenario-global*: one of each applies to every well in the scenario, set with `set_scenario`. **Expense, tax, differential, shrink/yield** (plus capex and interest) are *per-well within a scenario*, set with `set_well_models`. The split is deliberate — `set_well_models` has no forecast or price parameter.
 - **Interest** (WI / NRI) and **Capex** schedules are per-well, per-model, with their own multi-segment shapes.
 - **Scenarios** group these assignments: the scenario-global forecast and price models live on the scenario itself, while the per-well model links live in `well_models`. The `MAIN` scenario always exists.
+- **Names ignore letter case and outer spaces.** `main` is `MAIN`, for every model, scenario and run settings name; a file that already holds both spellings keeps both, each reached by its exact spelling.
 - **Well attributes** is a user-defined table — extra columns you add at runtime (text, numeric, or date).
 
 ---
@@ -160,7 +163,7 @@ for row in db.forecasts("PROP_001", model="MAIN"):
 
 The library does not write stored monthly volumes, and a `MONTHLY_VOLUMES` row is not a segment: `set_forecast` refuses a decline segment with no numbers. `set_forecast` on a phase that starts with stored months writes its segments and leaves the stored months as they are. A segment that starts after them is the ordinary case. One that starts earlier warns with `MonthlyVolumesWarning`, because Obsidian starts the phase at the first stored month and a segment has no effect until they end.
 
-`type_curves()` returns the saved type curves, one row per curve and phase; a forecast segment that follows one names it in `type_curve`. A `TypeCurve` builds up from `rate_start` to `rate_init` over `build_up_months`, declines at `decline_bridge` for `bridge_months`, then follows the Arps decline (`decline_init`, `b_factor`, `decline_min`, named as a forecast segment names them). Rates are per day at `normalization_lateral_length_ft`, which is `None` for a curve that is not normalized. `analog_apis` are the wells it was fitted to, and `fit_pxx`, `fit_kind` and `fit_forecasts_from` say how (all `None` where the file does not record it). The library does not write type curves.
+`type_curves()` returns the saved type curves, one row per curve and phase; a forecast segment that follows one names it in `type_curve`. A `TypeCurve` builds up from `rate_start` to `rate_init` over `build_up_months`, declines at `decline_bridge` for `bridge_months`, then follows the Arps decline (`decline_init`, `b_factor`, `decline_min`, named as a forecast segment names them). Rates are per day at `normalization_lateral_length_ft`, which is `None` for a curve that is not normalized. `analog_apis` are the wells it was fitted to, and `fit_pxx`, `fit_kind` and `fit_forecasts_from` say how (all `None` where the file does not record it). The library does not write type curves; the running Obsidian does (`app.type_curves.run`, in "The running Obsidian").
 
 **Economic models**
 
@@ -263,7 +266,7 @@ db.delete_monthly_prod(prop_id: str | None = None, *, confirm: bool = False) -> 
 db.delete_daily_prod(prop_id: str | None = None, *, confirm: bool = False) -> None
 ```
 
-Production writers take a flat list of rows — single-well or multi-well, the library groups by `prop_id` internally. `set_monthly_prod` upserts by `(prop_id, month)`; `set_daily_prod` upserts by `(prop_id, date)`. `set_monthly_prod` also fills a well's spud, completion and first production dates with its earliest production month where they are empty.
+Production writers take a flat list of rows — single-well or multi-well, the library groups by `prop_id` internally. `set_monthly_prod` upserts by `(prop_id, month)`; `set_daily_prod` upserts by `(prop_id, date)`. `set_monthly_prod` also fills a well's spud, completion and first production dates with its earliest production month where they are empty. A volume or rate is any real number or `None`: a numpy or pandas number (an integer column too) is stored as the same number, and `NaN` is stored as an empty cell, as `None` is. Text, a boolean and `pandas.NA` are refused, naming the well, the month or day and the field, and a call that refuses one row writes none.
 
 **Forecasts**
 
@@ -357,7 +360,7 @@ db.set_well_models(prop_ids: str | list[str], scenario: str, *,
                    interest_model: str | None = None) -> None
 ```
 
-`set_well_models` is a partial update — only kwargs you pass get written. Named-entity references (`expense_model`, `diff_model`, `tax_model`, `shrink_yield_model`) are validated before the transaction opens. Label tags (`capex_model`, `interest_model`) emit a `UserWarning` if no matching rows exist yet — a friendly typo guard.
+`set_well_models` is a partial update — only kwargs you pass get written. Named-entity references (`expense_model`, `diff_model`, `tax_model`, `shrink_yield_model`) are checked before anything is written (`ModelNotFoundError`). Label tags (`capex_model`, `interest_model`) emit a `UserWarning` if no matching rows exist yet — a friendly typo guard.
 
 **Run settings**
 
@@ -365,7 +368,7 @@ db.set_well_models(prop_ids: str | list[str], scenario: str, *,
 db.set_run_settings(name: str, *, effective_date: date | None = None) -> None
 ```
 
-Sets a run settings' effective date: the first day of a month, for example `date(2026, 7, 1)`. Each run settings keeps its own. A name the database does not have raises `ModelNotFoundError`. The other choices of a run settings are read-only here.
+Sets a run settings' effective date: the first day of a month from 2000-01 to 2040-12 (the years Obsidian's Economics ribbon offers), for example `date(2026, 7, 1)`. Each run settings keeps its own. A name the database does not have raises `ModelNotFoundError`. The other choices of a run settings are read-only here.
 
 **Well attributes**
 
@@ -426,11 +429,11 @@ ExpenseModelSegment(kind=ExpenseModelKind.SIMPLE, fixed_monthly=2500.0, ...)
 ExpenseModelSegment(kind=ExpenseModelKind.AGE_BASED, age_months=18,
                     fixed_monthly=2500.0, ...)
 ExpenseModelSegment(kind=ExpenseModelKind.DATE_BASED,
-                    effective_date=date(2026, 1, 1),
+                    start_date=date(2026, 1, 1),
                     fixed_monthly=2500.0, ...)
 ```
 
-`SIMPLE` rejects both `age_months` and `effective_date`; `AGE_BASED` requires `age_months`; `DATE_BASED` requires `effective_date`. Same shape on `TaxModelSegment`.
+`SIMPLE` rejects both `age_months` and `start_date`; `AGE_BASED` requires `age_months`; `DATE_BASED` requires `start_date`. Same shape on `TaxModelSegment`.
 
 ### What you read back
 
@@ -440,7 +443,7 @@ A value can read back slightly different from what you passed in:
 - **Price, differential and interest segments are monthly.** Each is saved on the first day of its month, and only one segment is allowed per month. Forecast segments, capex lines and dated expense or tax segments keep their exact day.
 - **Expense and tax models cover a well's whole life.** A model with a single segment is saved as `SIMPLE`, whatever start you gave it. The one exception is an age-based expense model that starts after month 0: it gets an extra month-0 copy of its first segment. In a model with several segments, a `SIMPLE` segment reads back as `DATE_BASED`, dated 2000-01-01.
 
-Out-of-range values raise `ValidationError`, for example a tax rate above 0.5, a forecast b-factor outside 0 to 5, a decline of 1 or more, or a negative rate. The message names the limit.
+Out-of-range values raise `ValidationError`, for example a tax rate above 0.5, a forecast b-factor outside 0 to 5, a decline of 1 or more, a negative rate or one above 10,000,000 a day, or an incline whose decline is below -100 (-10,000%). The message names the limit. A forecast incline (equal negative declines with a b-factor of 0) ramps up to the next segment's `rate_init`, so `set_forecast` refuses one that is the last segment of its phase; add a decline segment after it.
 
 ### Exceptions
 
@@ -782,7 +785,7 @@ points = [SurveyPointInput(
     point_md=md, point_tvd=tvd,
     azimuth_angle=az, inclination_angle=incl,
     deviation_ns=ns, deviation_ew=ew,
-) for md, tvd, az, incl, ns, ew in load_survey_csv("survey.csv")]
+) for md, tvd, az, incl, ns, ew in load_survey_csv("survey.csv")]  # your own loader
 
 with Database.open("wells.obsdb") as db:
     db.set_surveys("PROP_001", points)
@@ -837,13 +840,201 @@ with Database.open("wells.obsdb") as db, db.transaction():
 
 ---
 
+## The running Obsidian
+
+`upstream_edge.obsidian_db` reads and writes a database file. `upstream_edge.obsidian_api` talks to Obsidian itself while it runs on your computer. A call does what the matching screen does, through the same code: economics come from Obsidian's own engine, and a change shows on screen and in the change history at once.
+
+Turn it on in Obsidian's Settings window: **Local API for scripts and AI agents**. It listens on this computer only, and there is nothing more to install. This library never sends a call through a proxy. A program that calls the Local API with its own HTTP code instead (curl, `requests`, `httpx`, `urllib`) must set `NO_PROXY=127.0.0.1` and write `127.0.0.1`, not `localhost`: where `HTTP_PROXY` or `ALL_PROXY` is set, those tools send the request to the proxy and it fails.
+
+```python
+from upstream_edge.obsidian_api import App
+
+with App.connect(caller="quick_start.py") as app:
+    print(app)  # which Obsidian, and the database it has open
+
+    wells = app.wells.list(columns=["operator", "reservoir", "forecast_eur_oil_bbl"])
+    print(len(wells), "wells:", wells.fields)
+
+    oneline = app.economics.run(wells={"set": "all"})
+    for row in oneline.records()[:5]:
+        print(row["prop_id"], row["npv10_usd"], row["eur_oil_bbl"])
+```
+
+What it can do:
+
+| | Calls on `app` |
+|---|---|
+| Wells | `wells.list`, `wells.production`, `wells.interests`, `wells.select`, `wells.show_only`, `wells.clear`, `wells.add_filter`, `wells.remove_filter`, `wells.clear_filters`, `wells.delete`, `selection` |
+| Forecasts | `forecast.get`, `forecast.set`, `forecast.run` (auto-forecast, with its fit window `fit_window`, a look-back date `cutoff`, b-factor bounds `b_factor_min` and `b_factor_max`, terminal decline `decline_min`, the production it reads `data`, analog cohort guidance `cohort_guidance` and trailing zeros `ignore_trailing_zeros`), `forecast.copy`, `forecast.volumes`, `forecast.show` (the model on the Forecast screen, with others drawn behind it) |
+| Type curves | `type_curves.run` (fit a curve from analog wells at a percentile; a preview unless `save=True`), `type_curves.apply` (a saved curve as wells' forecast on a model), `type_curves.get` |
+| Schedules | `schedule.shift`, `schedule.set`, `schedule.get` (an undeveloped well's spud, completion and first production dates, with every forecast and capex line dated from them) |
+| Economics | `economics.run` (the Oneline), `economics.run_cashflow`, `economics.run_compare` (each takes a price deck of its own, `prices=`, for that run alone), `economics.get`, `economics.set` |
+| Econ models | `models.list`, `models.get`, `models.delete`, `models.set_price`, `models.set_expense`, `models.set_tax`, `models.set_diff`, `models.set_shrink_yield`, `scenarios.list`, `scenarios.create`, `scenarios.set`, `scenarios.delete`, `well_models.get`, `well_models.set`, `capex.get`, `capex.set`, `capex.delete`, `interest.get`, `interest.set` |
+| Files | `export` (the Oneline and Financial Model workbooks, the Detail CSV, the cash flow report as a PDF, and table files), `snapshot` (a version to go back to), `screenshot` |
+| Databases | `database.inspect` (an ARIES database's scenarios), `database.convert` (an Obsidian database from it), `database.open` |
+| The app | `status`, `state`, `mode`, `window.open`, `window.close`, `describe`, `cancel` |
+
+How it behaves:
+
+- **Arguments are passed by keyword**, named as Obsidian names them. Each call's docstring is Obsidian's own help for it: the arguments, what it changes and an example. [`AGENTS.md`](https://github.com/UpstreamEdge/upstream_edge/blob/main/AGENTS.md) collects the rules a script should follow.
+- **What is public** is what `from upstream_edge.obsidian_api import ...` offers (its `__all__`) and the methods and attributes this README and the docstrings name. The modules under it (`app`, `jobs`, `tables`) and their other names may change in any release.
+- **Where Obsidian is**: `app.state()` answers which database is open (`database`, `database_path`), its `well_count`, the `mode`, and how many wells are selected and shown. `app.status()` answers only how long Obsidian has been running and how many calls it has answered.
+- **Six calls answer rows, as a `Table`**: `wells.list`, `wells.production`, `economics.run`, `economics.run_cashflow`, `economics.run_compare` and `forecast.volumes`. Read it with `records()`, `column(name)`, `to_df()` (with pandas installed) or a loop; `fields` names the columns, `len(table)` counts the rows and `result` holds what came with them (`skipped`, `missing`, the picks a run was made with). A unit is the end of a field's name (`npv10_usd`, `eur_oil_bbl`). A table over 1,000,000 cells (rows times columns) comes through a temporary file by itself, deleted once it is read. To keep the rows, pass `path="C:/out/oneline.csv"` (and `overwrite=True` in a script that runs again): the `Table` reads the file the same way, and only `table.rows` is then empty. A file at the path you gave is always complete. `economics.run_compare` takes no `path` and at most 10,000 wells a call.
+- **Every other call answers a dict**, with the keys its docstring lists under Returns: `app.forecast.get(model=.., wells=..)["segments"]`, `app.capex.get(model=.., wells=..)["wells"]`, `app.models.get(kind=.., name=..)["segments"]`. `forecast.get` answers up to 1,000,000 cells (100,000 rows); for more, pass `path=` and read the file.
+- **Try a model for one run without saving it**: `app.economics.run(wells=.., expense_model="LOW LOE")` runs every well with that expense model in place of the one each well is assigned. `tax_model`, `diff_model`, `shrink_yield_model`, `price_model` and `forecast_model` work the same way, on `run`, `run_cashflow` and each case of `run_compare`. Nothing in the database changes.
+- **Price cases without price models**: `app.economics.run(wells=.., prices=[{"start_date": "2000-01-01", "oil": 65.0, "gas": 3.5, "ngl": 22.0}])` runs the wells on a deck sent with the call, and nothing is saved. `prices` works on `economics.run`, `economics.run_cashflow`, a case of `economics.run_compare` and `export`, and takes the segments `models.set_price` takes. Start the first segment at or before the run's effective date (a deck pays $0 before it), and name `prices` or `price_model`, not both. Prices are in dollars (oil and NGL -500 to 500 $/bbl, gas -50 to 50 $/Mcf), so a deck typed in cents is refused. A deck replaces the whole price model, NGL included: to change only oil, read the scenario's deck with `models.get(kind="price", name=..)` and send it back with the oil changed.
+- **NPV at any discount rate**: `app.economics.run_cashflow(wells=.., period="yearly_calendar", discount_rate=0.08)` answers `discounted_cash_flow_usd`, and its sum is the NPV at 8%. The Oneline carries its own fixed rates (`npv10_usd` and the others).
+- **A model field can be read per well.** `models.get` answers `field_refs` when a model's fields read a well attribute column, as the expense models of a converted ARIES database usually do. The number in `segments` is then only the fallback for a well with no value in the column, so writing new numbers with `models.set_expense` does not change what those wells are charged. To change it, change the column's values (`obsidian_db`'s `set_well_attribute`), or write the model with `field_refs=[]` to make every field a plain number again.
+- **Net or gross is the ribbon's switch.** Every economics number is NET (each well's interests) or GROSS (grossed up) by the NET / GROSS switch on Obsidian's Economics ribbon when the call was made. No call sets it; every run's result says which it ran in (`table.result["calc_mode"]`, `"net"` or `"gross"`), so check it before reporting a number.
+- **A run's columns are the same on every database.** `economics.run` and `economics.run_cashflow` always answer `net_condensate_bbl`, `bfit_cash_flow_usd` and `federal_tax_usd`: condensate is 0 for a well with none, and in a before-tax run the federal tax is 0 and `bfit_cash_flow_usd` equals `net_cash_flow_usd`.
+- **`economics.run_compare` answers each metric four ways**: `npv10_usd_a`, `npv10_usd_b`, `npv10_usd_delta` (b minus a) and `npv10_usd_delta_pct`. A well with economics in only one case has `reason` (a code, such as `economics_failed`) and `message` (the sentence, which names the case); both are `None` for a well in both.
+- **`economics.run` answers a totals row**: `table.totals()` is a dict keyed by field name (`table.totals()["npv10_usd"]`). `table.result["totals"]` holds the same row as a list aligned with `table.fields`; read it through `totals()`. Money and volumes are summed, `life_years` is the longest, and a column that is not a sum (`irr`, `roi`, the payouts) is `None`.
+- **Long work runs as a job** (economics, auto-forecast, exports, snapshots). The call waits for it, with no limit unless you set `app.job_timeout` (seconds; `JobTimeoutError` after that, and the job keeps running). `app.economics.run.start(wells=..)` returns the `Job` instead: `job.wait()`, `job.status()`, `job.cancel()`. Obsidian keeps a finished job's result for 10 minutes and only the newest 100, so wait for a job before starting many more. Obsidian runs one job at a time and answers four connections at once, so send one call at a time from one `App`.
+- **A refusal is an error named for what to do next.** `FixRequestError`: the request is wrong, and `error.detail` names the argument and the values it accepts. `AskUserError`: only the person at the screen can fix it (no database open, a read-only database). `AcknowledgeError`: Obsidian wants a warning accepted first. Every error is an `ObsidianApiError`, and `error.message` is a sentence for a person. Import the classes from `upstream_edge.obsidian_api` (`from upstream_edge.obsidian_api import FixRequestError, AskUserError`) and catch the one you can act on rather than a bare `Exception`. Four errors are not refusals: `NotRunningError` (no Obsidian is running as this Windows user, or its Local API is off), `ConnectionLostError` (the answer never came; send the call again with `request_id=error.request_id` and it does not run twice), `SeveralRunningError` (connect with `database=` or `pid=`) and `ApiVersionError` (update the older of the library and Obsidian). Each class's docstring says what to do.
+- **It waits where a person would.** A call made while Obsidian recalculates or loads waits up to `wait_ready` seconds, and a call that needs another screen switches to it; `app.switches` lists each switch made. For a script that runs while an engineer works in Obsidian, connect with `switch_mode=False`: a call that needs another screen then raises `SwitchModeError` in place of switching. A call whose own job is to change what is on screen still does (`wells.select`, `wells.show_only`, `wells.clear`, the filters, `forecast.show`, `economics.set`, `mode`, `window.open`), so leave those out of such a script.
+- **It stays with one database.** A script is for the database open when it connected, or the one named in `App.connect(database="field.obsdb")`. A script can also connect while no database is open and open one itself (`app.database.open`); its calls are then for that one. If the engineer opens another, the next call is refused and nothing is changed. A script that connects with no database open and opens none itself is held to none, so name the database (`database=`) in a script that writes.
+- **Wells are named the same way in most calls**: `wells={"set": "all"}` (or `"shown"` or `"selected"`, the well table's), `{"ids": [..]}`, or a plain list of ids. `wells.production` and `wells.interests` take ids only, up to 2,000 a call, and `wells.production` needs both `from_month` and `to_month`; for more wells, loop in chunks of 2,000. `forecast.volumes` takes at most 200 wells a call and needs `model=`. `app.wells.list().column("prop_id")` is every id.
+- **A forecast model exists once a forecast is saved on it**, so there is no empty model to create. `forecast.run(model=.., wells=.., replace_existing=.., secondary=.., save=True, new_model=True)` starts a model with the wells the run fits, `forecast.set(model=.., segments=.., new_model=True)` starts one from segments, and `forecast.copy` starts one that holds every well's forecast from another model. Without `new_model`, a run or a set writes only to a model that exists. Every `forecast.run` needs `replace_existing` and `secondary` (`"coupled"` derives gas and water from fitted ratios, `"independent"` fits each phase to its own history). No call lists the forecast models (`app.models.list(kind=..)` lists the econ models: price, expense, tax, diff, shrink_yield, capex and interest): `app.selection()["forecast_model"]` is the one on the Forecast screen, each scenario in `app.scenarios.list()` names its own, and a wrong name is refused with every name in `error.detail["choices"]`. The one exception is `scenarios.set(name=.., forecast_model=..)`: a scenario may be set up before its forecasts are run, so a model with no forecasts yet is accepted with a warning that names it.
+- **After a saved auto-forecast, read `fitted` and `skipped`.** `fitted` is the wells written. `skipped` is each well left out and why: an undeveloped well keeps its type curve, and a well with no production has nothing to fit. `saved` is true when the run wrote at least one well's forecast, so a save that fit no well answers `saved` false. A saved run answers no segments; `forecast.get` reads the numbers it fit.
+- **`fit_window` is one month for the whole call.** To fit each well from its own month, make one call per well; each call adds its well and keeps the others. Pass `new_model=True` until a call answers `created` true, then leave it out. A `before` fit's forecast starts at that month. A well whose production ends before a `from` month is left out (`skipped`, reason `no_production`), never fit on its full history.
+- **`cutoff` fits a well on its production before a date**, as the Forecast screen's backtest does: `forecast.run(model=.., wells=.., replace_existing=.., secondary=.., cutoff="2025-07-01")`, the first day of a month. Without it every run fits the whole history, whatever backtest cutoff the screen has on. With cohort guidance on, the cutoff must be the screen's backtest cutoff, or pass `cohort_guidance=False`. For a plain hindcast on any month, use `fit_window={"side": "before", "month": "2025-07"}`.
+- **Reschedule an undeveloped well with `schedule`** (reserve category DUC, PUD, PROB, POSS or LOC), never with `forecast.set` and `capex.set` one at a time. `app.schedule.shift(wells=.., months=6)` (or `days=`) moves each well's spud, completion and first production dates, and with them every forecast model's segments and every capex model's lines, in one write. `app.schedule.set(values=[{"prop_id": .., "first_production_date": "2028-01-01"}])` puts a well on a date; a date not sent keeps its gap to the one sent. To undo, save the `schedule.get` rows first and send them back: exact after one move, and after several also save and send back the `forecast.get` and `capex.get` rows. Both answer `written`, `rows` and `skipped` (a developed well is never moved), and warn `before_effective_date` when capital now falls before the run's effective date, where economics leave it out.
+- **A file goes in a folder that exists, outside the database's folder.** A `path=` for a table, an export or a screenshot is refused inside the open database's folder or below it, and Obsidian does not create the folder.
+- **A type curve is fit from analog wells, saved, then applied.** `app.type_curves.run(name="ACREAGE P50", wells=analogs, pxx=50, normalization={"lateral_length_ft": 10000})` fits oil, gas and water from the analogs and answers the curves without saving; add `save=True` to save them (`pxx=10` is a high curve, `pxx=90` a low one). `type_curves.apply(name=.., wells=.., forecast_model=.., new_model=True)` writes a saved curve onto wells as their forecast, and for an undeveloped well also moves its first production date to the curve's start. `type_curves.get()` reads the saved curves.
+- **`export` takes the picks `economics.run` takes.** `app.export(output="oneline", path=.., wells=.., scenario="STRESS")` writes the STRESS file without moving the ribbon; `forecast_model`, `price_model`, `expense_model`, `tax_model`, `diff_model`, `shrink_yield_model`, `run_settings` and `effective_date` work the same way. With no pick the file is the ribbon's, and the result always names the picks the file holds. The Economics outputs are `oneline` and `financial_model` (workbooks), `detail` (a CSV, one row per well per month) and `cashflow` (the report as a PDF; for the monthly numbers as a table, use `economics.run_cashflow`, a `Table` or a CSV with `path=`). A table output such as `header` is written as the file holds it and takes no pick.
+- **Filter the well table by a column**: `app.wells.add_filter(column="county", op="equals", value="MIDLAND")` adds a filter chip, as the window's Add Filter does, and answers how many wells show. A second call narrows the first. `wells.remove_filter(id=..)` takes one chip off and `wells.clear_filters()` all of them. After it, `wells={"set": "shown"}` on any call means the filtered wells. It filters by the header columns and WellAttributes; for a computed column (an EUR, `npv10_usd`) read `wells.list`, pick the ids in the script and call `wells.show_only`.
+- **Rates are fractions and interests are percents.** Tax rates, the gas shrink and a `FRACTION` differential are fractions (0.046, 0.92, 0.9); `wi_pct` and `nri_pct` are percents (75.0). Expenses are entered gross: a run charges the fixed amount and the variable rates times each well's working interest, the variable rates on wellhead volumes (gas before shrink). The NGL yield is per MMcf of wellhead gas, and ad valorem tax is on revenue before severance tax is taken off.
+- **A write is in the file when its call answers.** There is no save call, and `upstream_edge.obsidian_db` reads the change at once, also while Obsidian has the database open. No call closes a database: to run a script again from a clean start, copy the original to a new file name and open that one, and never copy over a file Obsidian has open.
+- **A delete asks first.** `models.delete`, `scenarios.delete`, `capex.delete` and `wells.delete` raise `AcknowledgeError` with what the delete moves. Send the call again with `acknowledge=error.detail["acknowledge"]`, or pass the code up front (`acknowledge=["delete_scenario"]`) when the delete is what the script is for. `wells.delete(wells=[..])` takes ids only and removes each well with everything that hangs off it: production, forecasts, interests, capex and its own econ models. Nothing brings a deleted well back but a snapshot, so call `app.snapshot()` first.
+- **Obsidian's warnings are Python warnings** (`ObsidianApiWarning`). The call did its work, and the warning says what to look at: for example, wells assigned an interest model they have no interest on.
+- **A DataFrame's columns are typed** by the table's `field_types`, whatever the values: numbers are `float64`, dates and months are pandas dates (a month is its first day), booleans are pandas' nullable `boolean`, and text stays text with `None` for an empty cell, so a `prop_id` made of digits keeps its leading zeros. In `rows`, `records()` and `column()` a date stays text (`2026-03-01`). With a pandas older than 2.2.2, install `numpy<2` beside it. In Jupyter, `await asyncio.to_thread(app.economics.run_cashflow, wells=.., period="monthly")` keeps the notebook live during a long call.
+- **A snapshot is a copy, and no call restores one.** `app.snapshot()` answers the copy's `path`, in the `_Archive` folder beside the database, and Database mode lists it as a version. The file stays there and becomes the open database's Parent, and no API call removes it, so after a snapshot taken for a test write, tell the user its path. `app.database.open(path=snapshot["path"])` opens the copy itself; the original file stays as the script left it. No `obsidian_api` call deletes a forecast model or a type curve, so a script that makes them cannot take them out again while Obsidian has the database open: take the snapshot first. (On a file Obsidian does not have open, `obsidian_db`'s `delete_forecast(model=.., confirm=True)` removes a forecast model.)
+- **A script nobody watches** (Windows Task Scheduler). Obsidian must already be open as the same Windows user, signed in (`app.state()["signed_in"]`), with the Local API on and the database open: `App.connect` never starts it, and raises `NotRunningError` at once when there is none. Set `app.job_timeout`, pass `overwrite=True` with every `path=`, let an error you do not handle end the script (the task's history shows its message), and set `PYTHONUTF8=1` when the output goes to a log file.
+- **Under a type checker** (Pylance, pyright) a deck, segments or a well pick held in a variable is seen as a plain `dict` and flagged, though it runs. Annotate it with the client's own type: `from upstream_edge.obsidian_api.types import PriceSegmentInput`, then `deck: list[PriceSegmentInput] = [{..}]`, where a date may be a `datetime.date` or `YYYY-MM-DD` text. The same module has `SegmentInput` (forecast segments), `CapexItemInput`, `InterestSegmentInput`, `ExpenseSegmentInput`, `TaxSegmentInput`, `DiffSegmentInput`, `CasePicks` (a case of `run_compare`), `WellPickSet` and `WellPickIds` (`wells=`) and `FitWindowInfo`; a list of phases is `list[Literal["oil", "gas", "water"]]`. A misspelled key is then caught before the script runs. A call also takes rows as a read answered them (`PriceSegment` from `models.get`, `ScheduleRow` from `schedule.get`), so they can be sent straight back.
+
+### From an ARIES database to the value of each forecast
+
+One script, start to finish: convert an ARIES database, read the production, save auto-forecast variations as forecast models, show them on the Forecast screen, load a price deck, and compare what each forecast is worth.
+
+```python
+from upstream_edge.obsidian_api import App
+
+with App.connect(caller="forecast_options.py") as app:  # Obsidian is running; no database has to be open
+    # 1. Convert the ARIES database and open the result. The new database is written beside
+    #    the ARIES file and never replaces one that is there.
+    converted = app.database.convert(path="C:/deal/Field.accdb")
+    app.database.open(path=converted["database_path"])
+    base = converted["forecast_model"] or "MAIN"  # the forecast model the ARIES forecasts are on
+    for warning in converted["warnings"]:  # what the conversion wants looked at; each has a message
+        print(warning["table"], warning["well_count"], "wells:", warning["message"])
+
+    # 2. Monthly production, to look for shut-ins, recompletions and bad months. A month
+    #    the database has no row for is left out, not zero.
+    ids = app.wells.list().column("prop_id")
+    producing: set[str] = set()
+    for first in range(0, len(ids), 2000):  # wells.production takes up to 2,000 ids a call
+        production = app.wells.production(wells=ids[first : first + 2000], from_month="1900-01", to_month="2100-12")
+        producing.update(production.column("prop_id"))
+    wells = sorted(producing)[:3]  # the wells your review picks
+
+    # 3. One forecast model per variation, each started by its own saved run and holding
+    #    the wells that run fits.
+    variations = {
+        "LOW B": {"b_factor_max": 0.8},
+        "HIGH B": {"b_factor_min": 1.0},
+        "FROM 2023": {"fit_window": {"side": "from", "month": "2023-01"}},
+    }
+    for model, settings in variations.items():
+        run = app.forecast.run(model=model, wells=wells, save=True, new_model=True, replace_existing=True, secondary="coupled", **settings)
+        print(model, "wrote", run["fitted"], "left out", run["skipped"])
+
+    # 4. On screen: one well, one model selected, the others drawn behind it.
+    app.wells.select(wells=wells[:1])
+    app.forecast.show(model="LOW B", background_models=["HIGH B", "FROM 2023", base])
+    app.screenshot(path="C:/review/forecast_options.png")  # a folder that exists, not the database's own
+
+    # 5. Economic inputs, in a scenario of their own.
+    #    The deck starts in 2000 because a deck pays $0 before its first start_date.
+    app.models.set_price(name="REVIEW DECK", segments=[{"start_date": "2000-01-01", "oil": 68.0, "gas": 3.4, "ngl": 24.0}])
+    app.scenarios.create(name="REVIEW", copy_from=converted["default_scenario"])
+    app.scenarios.set(name="REVIEW", forecast_model="LOW B", price_model="REVIEW DECK")
+
+    # 6. What each forecast model is worth against the first.
+    for model in ["HIGH B", "FROM 2023", base]:
+        compared = app.economics.run_compare(wells=wells, a={"scenario": "REVIEW"}, b={"scenario": "REVIEW", "forecast_model": model})
+        total = compared.totals()
+        print(model, total["npv10_usd_b"], "against", total["npv10_usd_a"], "difference", total["npv10_usd_delta"])
+```
+
+- `database.convert` writes the new database beside the ARIES file and is refused when one is already there. `database.inspect` tells you first (`database_exists`) and lists the scenarios it would convert. The converted forecasts are on `converted["forecast_model"]`, which is often not `MAIN`.
+- Each of `converted["warnings"]` has a `message` to read, written in plain characters. A well or model name inside one is as the database holds it. If a name has a character your console cannot print and the script's output is piped on Windows, run Python in UTF-8 mode (`PYTHONUTF8=1`).
+- With one well selected, `forecast.show` draws each background model as its own labeled line. With several selected it draws their sum.
+- Interests and capital are each well's own rows on a named model (`interest.set`, `capex.set`). Write them before `well_models.set` assigns that model: a well assigned an interest model it has no row on runs at zero, and the call warns. A well has no abandonment cost on a new capex model until `capex.set(wells=.., model=.., abandonment=..)` writes one.
+- `forecast_model=` on `economics.run`, or on a case of `run_compare`, values a forecast model without changing the scenario.
+
+Which of the two to use: while Obsidian has a database open, change it through `obsidian_api`. Use `obsidian_db` for a file Obsidian does not have open, and for what the app has no call for, such as loading production or adding wells. Obsidian notices a change made to its open file and reads it in, and the next `obsidian_api` call waits until it has, so a script needs no sleep between the two.
+
+The package and Obsidian do not have to be the same age. `app.call("verb", action="..", ..)` reaches a call newer than this package, and a `ContractChangedWarning` says when a call this package knows has changed in Obsidian. What a newer Obsidian only adds never warns.
+
+### Without Python
+
+Any program that speaks HTTP can call the Local API: PowerShell, curl, C#, a scheduled task. This package does nothing a program cannot do itself, in four steps.
+
+1. **Find Obsidian.** Each running Obsidian with the Local API on keeps a file `%LOCALAPPDATA%\UpstreamEdge\Obsidian\app_api\app_api.<pid>.json` with its `port` and a `token`, and `pid`, `api_version`, `obsidian_version` and `started`. Both change at every launch and every time the switch is turned on, so read the file each time a script starts. Obsidian holds the file open while it runs: open it for reading with read and write sharing, or Windows refuses. A file left by an Obsidian that crashed is removed at its next launch; it is one you can open for writing.
+2. **Call it.** `POST http://127.0.0.1:<port>/v1` with the header `Authorization: Bearer <token>`, `Content-Type: application/json`, and the call as a JSON object sent as UTF-8 bytes. The verb and its arguments are named as in this package: `app.wells.list(columns=["operator"])` is `{"verb": "wells", "action": "list", "columns": ["operator"]}`. Add `"caller"` with your script's name; Obsidian's Settings window and log show it. `{"verb": "describe"}` answers every verb with its arguments and help.
+3. **Read the reply.** `"status": "done"` carries `result`. `"status": "accepted"` carries a `job` id: ask `GET /v1/jobs/<job>?wait=30` (at most 60 seconds a request) until `status` is no longer `running`; then it is `done` with `result`, or not done with `reason` and `message`. A refusal is `"status": "rejected"` with an HTTP status of 400 or more, `reason`, `message`, often `detail`, and `remedy` (what to do: `fix_request`, `wait`, `ask_user`, ...).
+4. **Writes.** Put a `request_id` of your own (any text, new for each call) on every call that changes something. If the reply is lost, send the same request with the same id: within ten minutes it does not run twice.
+
+Rules for your own code: write `127.0.0.1`, never `localhost` (it is tried on IPv6 first, 2 seconds a call), and set `NO_PROXY=127.0.0.1`, or curl, `requests` and the like send the call to a proxy, where it fails. The token works only on this computer while that Obsidian runs; keep it out of logs and support emails.
+
+Windows PowerShell 5.1, nothing to install:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$files = @(Get-ChildItem "$env:LOCALAPPDATA\UpstreamEdge\Obsidian\app_api\app_api.*.json")
+if ($files.Count -ne 1) { throw "$($files.Count) Obsidians are running with the Local API on" }
+# Obsidian holds the file open while it runs: open it sharing read and write.
+$stream = [IO.File]::Open($files[0].FullName, 'Open', 'Read', 'ReadWrite')
+$api = (New-Object IO.StreamReader($stream)).ReadToEnd() | ConvertFrom-Json
+$stream.Close()
+$base = "http://127.0.0.1:$($api.port)/v1"
+$headers = @{ Authorization = "Bearer $($api.token)" }
+
+function Invoke-Obsidian([string]$Json) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
+    Invoke-RestMethod -Method Post -Uri $base -Headers $headers -ContentType 'application/json' -Body $bytes
+}
+
+$reply = Invoke-Obsidian '{"verb": "status", "caller": "example.ps1"}'
+"$($reply.state.database): $($reply.state.well_count) wells"
+
+$reply = Invoke-Obsidian ('{"verb": "export", "output": "oneline", "wells": {"set": "all"}, "path": ' + (ConvertTo-Json 'C:\Reports\Oneline.xlsx') + ', "overwrite": true, "request_id": "' + [guid]::NewGuid() + '", "caller": "example.ps1"}')
+$job = $reply.job
+do {
+    $reply = Invoke-RestMethod -Uri "$base/jobs/${job}?wait=30" -Headers $headers
+} while ($reply.status -eq 'running')
+if ($reply.status -ne 'done') { throw "$($reply.reason): $($reply.message)" }
+"wrote $($reply.result.path)"
+
+try {
+    Invoke-Obsidian '{"verb": "wells", "action": "list", "columns": ["no_such_column"]}' | Out-Null
+} catch {
+    $refusal = $_.ErrorDetails.Message | ConvertFrom-Json
+    "refused: $($refusal.reason): $($refusal.message)"
+}
+```
+
+`Invoke-RestMethod` raises on a refusal; its body is in `$_.ErrorDetails.Message`.
+
+---
+
 ## Working with AI assistants
 
 AI coding assistants — Claude, Cursor, Copilot, and the rest — drive this library well. Point one at your repository and ask it to *"pull last quarter's production for every Permian well into a CSV"* or *"rebuild the STRIP_2026 price deck from this spreadsheet"* and you should get something runnable on the first pass.
 
 A few things make that work:
 
-- **[`AGENTS.md`](AGENTS.md)** ships at the repository root. It's a dense, agent-targeted bootstrap doc — domain glossary, do's and don'ts, common pitfalls, a startup sequence, and an FAQ. One read and the agent is oriented; you don't have to write the prompt yourself.
+- **[`AGENTS.md`](https://github.com/UpstreamEdge/upstream_edge/blob/main/AGENTS.md)** ships at the repository root, and inside the installed package as `upstream_edge/AGENTS.md` (`pip show -f upstream-edge` lists it). It's a dense, agent-targeted bootstrap doc — domain glossary, do's and don'ts, common pitfalls, a startup sequence, and an FAQ. One read and the agent is oriented; you don't have to write the prompt yourself.
 - **Methods have typed signatures and source docstrings.** Agents can inspect the public API directly instead of guessing table names or row shapes.
 - **Errors point at the fix.** Misspell a field and the exception names the method, the bad value, and the valid alternatives when available.
 - **Destructive operations need `confirm=True`.** An agent can't quietly wipe data; it has to name the flag.

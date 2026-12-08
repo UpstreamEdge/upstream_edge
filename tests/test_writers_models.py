@@ -59,7 +59,7 @@ def test_shared_model_writers_round_trip(tmp_path):
             [
                 TaxModelSegment(
                     kind=TaxModelKind.DATE_BASED,
-                    effective_date=date(2026, 1, 1),
+                    start_date=date(2026, 1, 1),
                     sev_tax_oil=0.04,
                     sev_tax_gas=0.05,
                     sev_tax_ngl=0.03,
@@ -86,7 +86,7 @@ def test_shared_model_writers_round_trip(tmp_path):
         assert db.expense_models("OPEX")[0].fixed_monthly == 2500.0
         # A single-segment model is saved as SIMPLE, as Obsidian saves it.
         assert db.tax_models("TAX")[0].kind is TaxModelKind.SIMPLE
-        assert db.tax_models("TAX")[0].effective_date is None
+        assert db.tax_models("TAX")[0].start_date is None
         assert db.diff_models("DIFF")[0].oil_method is DiffType.DOLLAR
         assert db.shrink_yield_models("SY")[0].gas_shrink_frac == 0.12
 

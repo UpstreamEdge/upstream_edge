@@ -2,7 +2,8 @@
 
 The names the fields had before keep working as keywords and attributes; a
 script written against 1.2 runs unchanged unless it reads one of those
-DataFrame columns by its old name.
+DataFrame columns by its old name. The same holds for an expense or tax
+segment's ``start_date``, which was ``effective_date`` through 1.4.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ from conftest import (
 
 from upstream_edge.obsidian_db import (
     Database,
+    ExpenseModel,
+    ExpenseModelKind,
+    ExpenseModelSegment,
     MonthlyRow,
     RsvCat,
     TaxModel,
@@ -135,7 +139,8 @@ def test_a_well_is_built_and_read_under_the_earlier_names_too():
 
 
 def test_the_earlier_names_are_not_in_a_signature():
-    for row_type in (Well, WellModels, TaxModel, TaxModelSegment, MonthlyRow):
+    row_types = (Well, WellModels, TaxModel, TaxModelSegment, ExpenseModel, ExpenseModelSegment, MonthlyRow)  # fmt: skip
+    for row_type in row_types:
         parameters = set(inspect.signature(row_type).parameters)
         assert parameters == set(field_names(row_type)), row_type.__name__
 
@@ -192,7 +197,7 @@ def test_a_tax_segment_takes_the_rate_under_either_spelling():
     by_place = TaxModelSegment(TaxModelKind.AGE_BASED, 0.046, 0.075, 0.075, 0.02, 12)
     assert by_name == by_earlier
     assert by_earlier.ad_valorem_tax == by_earlier.ad_valorum_tax == 0.02
-    assert (by_place.ad_valorem_tax, by_place.age_months, by_place.effective_date) == (
+    assert (by_place.ad_valorem_tax, by_place.age_months, by_place.start_date) == (
         0.02,
         12,
         None,
@@ -234,6 +239,76 @@ def test_a_tax_model_written_under_the_earlier_spelling_reads_under_both(tmp_pat
             )
         pytest.importorskip("pandas")
         assert list(db.tax_models_df().columns)[5] == "ad_valorem_tax"
+
+
+# ── expense and tax segment start dates ──────────────────────────────────────
+
+# (the row type, its values up to the rates)
+DATED_ROWS = [
+    (ExpenseModelSegment, (ExpenseModelKind.DATE_BASED, 2500.0, 4.0, 0.3, 1.0)),
+    (ExpenseModel, ("LOE", ExpenseModelKind.DATE_BASED, 2500.0, 4.0, 0.3, 1.0)),
+    (TaxModelSegment, (TaxModelKind.DATE_BASED, 0.046, 0.075, 0.075, 0.02)),
+    (TaxModel, ("SEV", TaxModelKind.DATE_BASED, 0.046, 0.075, 0.075, 0.02)),
+]
+
+
+@pytest.mark.parametrize(("row_type", "values"), DATED_ROWS)
+def test_a_dated_segment_takes_its_start_under_either_name(row_type, values):
+    day, later = date(2026, 1, 1), date(2027, 1, 1)
+    by_name = row_type(*values, start_date=day)
+    by_earlier = row_type(*values, effective_date=day)
+    by_place = row_type(*values, None, day)
+    assert by_name == by_earlier == by_place
+    assert hash(by_name) == hash(by_earlier)
+    assert by_earlier.start_date == by_earlier.effective_date == day
+    assert "start_date=datetime.date(2026, 1, 1)" in repr(by_earlier)
+    assert "effective_date" not in repr(by_earlier)
+    assert field_names(row_type)[-2:] == ["age_months", "start_date"]
+    assert row_type(*values).effective_date is None
+    # `dataclasses.replace` under either name, as a 1.4 script calls it.
+    assert dataclasses.replace(by_name, effective_date=later).start_date == later
+    assert dataclasses.replace(by_earlier, start_date=later).effective_date == later
+    with pytest.raises(TypeError, match="multiple values"):
+        row_type(*values, None, day, effective_date=day)
+    with pytest.raises((AttributeError, TypeError)):  # read-only, like every field
+        by_name.effective_date = later
+
+
+def test_dated_models_written_under_the_earlier_name_read_under_both(tmp_path):
+    path = make(tmp_path)
+    first, second = date(2026, 1, 1), date(2027, 1, 1)
+    with Database.open(path) as db:
+        db.set_expense_model(
+            "LOE",
+            [
+                ExpenseModelSegment(ExpenseModelKind.DATE_BASED, 2500.0, 4.0, 0.3, 1.0, effective_date=first),
+                ExpenseModelSegment(ExpenseModelKind.DATE_BASED, 2000.0, 4.0, 0.3, 1.0, start_date=second),
+            ],
+        )  # fmt: skip
+        db.set_tax_model(
+            "SEV",
+            [
+                TaxModelSegment(TaxModelKind.DATE_BASED, 0.046, 0.075, 0.075, 0.02, effective_date=first),
+                TaxModelSegment(TaxModelKind.DATE_BASED, 0.05, 0.075, 0.075, 0.02, start_date=second),
+            ],
+        )  # fmt: skip
+        for models in (db.expense_models("LOE"), db.tax_models("SEV")):
+            assert [model.start_date for model in models] == [first, second]
+            assert [model.effective_date for model in models] == [first, second]
+        with pytest.raises(ValidationError, match="DATE_BASED segments require start_date"):
+            db.set_tax_model(
+                "SEV", [TaxModelSegment(TaxModelKind.DATE_BASED, 0.046, 0.075, 0.075, 0.02)]
+            )
+        with pytest.raises(
+            ValidationError, match="SIMPLE segments reject age_months and start_date"
+        ):
+            db.set_expense_model(
+                "LOE",
+                [ExpenseModelSegment(ExpenseModelKind.SIMPLE, 2500.0, 4.0, 0.3, 1.0, effective_date=first)],
+            )  # fmt: skip
+        pytest.importorskip("pandas")
+        assert list(db.expense_models_df().columns)[-2:] == ["age_months", "start_date"]
+        assert list(db.tax_models_df().columns)[-2:] == ["age_months", "start_date"]
 
 
 # ── monthly production ───────────────────────────────────────────────────────

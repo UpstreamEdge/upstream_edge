@@ -11,8 +11,20 @@ from typing import TypeVar
 
 from . import _field_refs
 from ._sql import (
+    CAPEX_MODEL_NAMES,
+    DIFF_MODEL_NAMES,
+    EXPENSE_MODEL_NAMES,
+    FORECAST_MODEL_NAMES,
+    INTEREST_MODEL_NAMES,
+    PRICE_MODEL_NAMES,
+    RUN_SETTINGS_NAMES,
+    SCENARIO_NAMES,
+    SHRINK_YIELD_MODEL_NAMES,
+    TAX_MODEL_NAMES,
+    NameSources,
     missing_table_name,
     parse_date,
+    resolve_name,
     stored_monthly_volumes,
     tax_ad_valorem_column,
 )
@@ -65,6 +77,17 @@ def _shared_model_where(column: str, name: str | None) -> str:
     if name is None:
         return f"WHERE instr({column}, '<>') = 0"
     return f"WHERE {column} = ?"
+
+
+# A name asked for is read under its stored spelling: names ignore letter case
+# and outer spaces (`resolve_name`).
+def _stored_name(conn: sqlite3.Connection, name: str | None, sources: NameSources) -> str | None:
+    if name is None:
+        return None
+    try:
+        return resolve_name(conn, name, sources)
+    except sqlite3.OperationalError as exc:
+        raise DataIntegrityError(f"SQLite operation failed for reader query: {exc}") from exc
 
 
 def wells(conn: sqlite3.Connection) -> list[Well]:
@@ -173,6 +196,7 @@ def forecasts(
 ) -> list[Forecast]:
     """Return forecast rows with optional PropID and model filters: the
     segments, and any stored monthly volumes a forecast starts with."""
+    model = _stored_name(conn, model, FORECAST_MODEL_NAMES)
     clauses: list[str] = []
     params: list[object] = []
     if prop_id is not None:
@@ -214,10 +238,8 @@ def _forecast_segment(row: sqlite3.Row) -> Forecast:
     """Build a ``Forecast`` from one row of the Forecast table.
 
     A type-curve segment's four numbers are always None, whatever the file
-    holds. Obsidian leaves them empty when the curve is applied and fills them
-    with 0.0 the next time it opens the file. The curve gives the segment its
-    shape; the only use Obsidian has for the numbers is as the rate an incline
-    just before it ramps to, which ``set_forecast`` does not allow.
+    holds. The curve gives the segment its shape; the only use Obsidian has
+    for the numbers is as the rate an incline just before it ramps to, which ``set_forecast`` does not allow.
     """
     type_curve = _optional_str(row["type_curve"])
 
@@ -305,6 +327,7 @@ def _stored_monthly_volumes(
 
 def price_models(conn: sqlite3.Connection, name: str | None = None) -> list[PriceModel]:
     """Return price model segments, optionally filtered by name."""
+    name = _stored_name(conn, name, PRICE_MODEL_NAMES)
     where = "" if name is None else "WHERE price_model_name = ?"
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -331,6 +354,7 @@ def price_models(conn: sqlite3.Connection, name: str | None = None) -> list[Pric
 
 def expense_models(conn: sqlite3.Connection, name: str | None = None) -> list[ExpenseModel]:
     """Return expense model segments, optionally filtered by name."""
+    name = _stored_name(conn, name, EXPENSE_MODEL_NAMES)
     where = _shared_model_where("exp_model_name", name)
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -343,24 +367,27 @@ def expense_models(conn: sqlite3.Connection, name: str | None = None) -> list[Ex
         """,
         params,
     )
-    return [
-        ExpenseModel(
-            name=str(row["exp_model_name"]),
-            kind=kind,
-            fixed_monthly=float(row["fixed_monthly"]),
-            variable_oil=float(row["variable_oil"]),
-            variable_gas=float(row["variable_gas"]),
-            variable_water=float(row["variable_water"]),
-            age_months=age_months,
-            effective_date=effective_date,
-        )
-        for row in rows
-        for kind, age_months, effective_date in [_expense_kind(row["model_type"])]
-    ]
+    return _in_segment_order(
+        [
+            ExpenseModel(
+                name=str(row["exp_model_name"]),
+                kind=kind,
+                fixed_monthly=float(row["fixed_monthly"]),
+                variable_oil=float(row["variable_oil"]),
+                variable_gas=float(row["variable_gas"]),
+                variable_water=float(row["variable_water"]),
+                age_months=age_months,
+                start_date=start_date,
+            )
+            for row in rows
+            for kind, age_months, start_date in [_expense_kind(row["model_type"])]
+        ]
+    )
 
 
 def tax_models(conn: sqlite3.Connection, name: str | None = None) -> list[TaxModel]:
     """Return tax model segments, optionally filtered by name."""
+    name = _stored_name(conn, name, TAX_MODEL_NAMES)
     where = _shared_model_where("tax_model_name", name)
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -374,24 +401,51 @@ def tax_models(conn: sqlite3.Connection, name: str | None = None) -> list[TaxMod
         """,
         params,
     )
-    return [
-        TaxModel(
-            name=str(row["tax_model_name"]),
-            kind=kind,
-            sev_tax_oil=float(row["sev_tax_oil"]),
-            sev_tax_gas=float(row["sev_tax_gas"]),
-            sev_tax_ngl=float(row["sev_tax_ngl"]),
-            ad_valorem_tax=float(row["ad_valorem_tax"]),
-            age_months=age_months,
-            effective_date=effective_date,
-        )
-        for row in rows
-        for kind, age_months, effective_date in [_tax_kind(row["model_type"])]
-    ]
+    return _in_segment_order(
+        [
+            TaxModel(
+                name=str(row["tax_model_name"]),
+                kind=kind,
+                sev_tax_oil=float(row["sev_tax_oil"]),
+                sev_tax_gas=float(row["sev_tax_gas"]),
+                sev_tax_ngl=float(row["sev_tax_ngl"]),
+                ad_valorem_tax=float(row["ad_valorem_tax"]),
+                age_months=age_months,
+                start_date=start_date,
+            )
+            for row in rows
+            for kind, age_months, start_date in [_tax_kind(row["model_type"])]
+        ]
+    )
+
+
+_SegmentT = TypeVar("_SegmentT", ExpenseModel, TaxModel)
+
+
+def _in_segment_order(segments: list[_SegmentT]) -> list[_SegmentT]:
+    """Each model's segments in Obsidian's order: dated ones by date, then aged
+    ones by age (6 before 12, which the stored text sorts the other way). The
+    models stay in the query's name order. ``ModelFieldRef.segment`` counts in
+    this order too."""
+    first: dict[str, int] = {}
+    for place, segment in enumerate(segments):
+        first.setdefault(segment.name, place)
+
+    def key(segment: _SegmentT) -> tuple[int, tuple[int, int]]:
+        if segment.age_months is not None:
+            start = _field_refs.aged_start(segment.age_months)
+        elif segment.start_date is not None:
+            start = _field_refs.dated_start(segment.start_date)
+        else:
+            start = _field_refs.simple_start()
+        return first[segment.name], _field_refs.order(start)
+
+    return sorted(segments, key=key)
 
 
 def diff_models(conn: sqlite3.Connection, name: str | None = None) -> list[DiffModel]:
     """Return differential model segments, optionally filtered by name."""
+    name = _stored_name(conn, name, DIFF_MODEL_NAMES)
     where = _shared_model_where("diff_model_name", name)
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -430,6 +484,7 @@ def shrink_yield_models(
     conn: sqlite3.Connection, name: str | None = None
 ) -> list[ShrinkYieldModel]:
     """Return shrink/yield models, optionally filtered by name."""
+    name = _stored_name(conn, name, SHRINK_YIELD_MODEL_NAMES)
     where = _shared_model_where("shrink_yield_model_name", name)
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -456,6 +511,7 @@ def well_models(
     conn: sqlite3.Connection, prop_id: str | None = None, scenario: str | None = None
 ) -> list[WellModels]:
     """Return per-well scenario model assignments."""
+    scenario = _stored_name(conn, scenario, SCENARIO_NAMES)
     clauses: list[str] = []
     params: list[object] = []
     if prop_id is not None:
@@ -495,6 +551,7 @@ def interest(
     conn: sqlite3.Connection, prop_id: str | None = None, model: str | None = None
 ) -> list[Interest]:
     """Return interest schedule rows."""
+    model = _stored_name(conn, model, INTEREST_MODEL_NAMES)
     clauses: list[str] = []
     params: list[object] = []
     if prop_id is not None:
@@ -530,6 +587,7 @@ def capex(
     conn: sqlite3.Connection, prop_id: str | None = None, model: str | None = None
 ) -> list[Capex]:
     """Return capex schedule rows."""
+    model = _stored_name(conn, model, CAPEX_MODEL_NAMES)
     clauses: list[str] = []
     params: list[object] = []
     if prop_id is not None:
@@ -566,6 +624,7 @@ def abandonment(
     conn: sqlite3.Connection, prop_id: str | None = None, model: str | None = None
 ) -> list[Abandonment]:
     """Return abandonment cost rows."""
+    model = _stored_name(conn, model, CAPEX_MODEL_NAMES)
     clauses: list[str] = []
     params: list[object] = []
     if prop_id is not None:
@@ -597,6 +656,7 @@ def abandonment(
 
 def scenarios(conn: sqlite3.Connection, name: str | None = None) -> list[Scenario]:
     """Return scenario rows, optionally filtered by name."""
+    name = _stored_name(conn, name, SCENARIO_NAMES)
     where = "" if name is None else "WHERE scenario = ?"
     params: tuple[object, ...] = () if name is None else (name,)
     rows = _query(
@@ -640,6 +700,7 @@ def run_settings(conn: sqlite3.Connection, name: str | None = None) -> list[RunS
     read becomes July 2024; and the three presets take the choices Obsidian
     holds them to.
     """
+    name = _stored_name(conn, name, RUN_SETTINGS_NAMES)
     where = "" if name is None else "WHERE settings_name = ?"
     params: tuple[object, ...] = () if name is None else (name,)
     columns = _columns(conn, "RunSettings")
@@ -767,6 +828,15 @@ def type_curves(conn: sqlite3.Connection, name: str | None = None) -> list[TypeC
     return curves
 
 
+# Where the names of each kind of model that can hold a field reference live.
+_FIELD_REF_MODEL_NAMES: dict[ModelKind, NameSources] = {
+    ModelKind.EXPENSE: EXPENSE_MODEL_NAMES,
+    ModelKind.TAX: TAX_MODEL_NAMES,
+    ModelKind.DIFF: DIFF_MODEL_NAMES,
+    ModelKind.SHRINK_YIELD: SHRINK_YIELD_MODEL_NAMES,
+}
+
+
 def model_field_refs(
     conn: sqlite3.Connection, kind: ModelKind | None = None, name: str | None = None
 ) -> list[ModelFieldRef]:
@@ -775,7 +845,14 @@ def model_field_refs(
     A file without the EconModelFieldRefs table predates them and has none.
     """
     try:
-        return _field_refs.read(conn, kind, name)
+        if name is None:
+            return _field_refs.read(conn, kind, None)
+        # Each kind keeps its own names, so the name is looked up kind by kind.
+        refs: list[ModelFieldRef] = []
+        for each, sources in _FIELD_REF_MODEL_NAMES.items():
+            if kind is None or kind == each:
+                refs += _field_refs.read(conn, each, _stored_name(conn, name, sources))
+        return sorted(refs, key=lambda ref: (ref.kind.value, ref.name, ref.segment, ref.field))
     except sqlite3.OperationalError as exc:
         raise DataIntegrityError(f"SQLite operation failed for reader query: {exc}") from exc
 
@@ -1009,7 +1086,7 @@ def _is_number(value: object) -> bool:
 
 def _digits(text: str) -> int:
     """The number spelled by the ASCII digits in the text; 0 when there are
-    none or they do not fit Obsidian's 32-bit count."""
+    none or they are larger than Obsidian reads."""
     digits = "".join(character for character in text if character in "0123456789")
     number = int(digits) if digits else 0
     return number if number <= 0xFFFFFFFF else 0
@@ -1203,13 +1280,13 @@ def _enum_from_db(enum_cls: type[EnumT], value: object, *, field: str) -> EnumT:
 
 
 def _expense_kind(value: object) -> tuple[ExpenseModelKind, int | None, date | None]:
-    kind, age_months, effective_date = _model_kind(str(value), field="ExpenseModel.model_type")
-    return ExpenseModelKind(kind.value), age_months, effective_date
+    kind, age_months, start_date = _model_kind(str(value), field="ExpenseModel.model_type")
+    return ExpenseModelKind(kind.value), age_months, start_date
 
 
 def _tax_kind(value: object) -> tuple[TaxModelKind, int | None, date | None]:
-    kind, age_months, effective_date = _model_kind(str(value), field="TaxModel.model_type")
-    return TaxModelKind(kind.value), age_months, effective_date
+    kind, age_months, start_date = _model_kind(str(value), field="TaxModel.model_type")
+    return TaxModelKind(kind.value), age_months, start_date
 
 
 def _model_kind(value: str, *, field: str) -> tuple[ExpenseModelKind, int | None, date | None]:

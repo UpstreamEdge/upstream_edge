@@ -34,7 +34,7 @@ from datetime import datetime
 
 LOGGER = logging.getLogger("upstream_edge.obsidian_db")
 
-# Obsidian's `ChangeSource::External`. The integer is a published contract.
+# Obsidian's value for a change made outside the app. The integer is a published contract.
 SOURCE_EXTERNAL = 3
 COALESCE_SECONDS = 30
 
@@ -106,6 +106,7 @@ class ChangeRecorder:
         try:
             conn.execute("DELETE FROM ChangeLog WHERE prop_id = ?", (prop_id,))
         except sqlite3.Error as exc:
+            _raise_if_transaction_ended(conn, exc)
             LOGGER.debug("ChangeLog rows of %s not removed: %s", prop_id, exc)
 
     def flush(self, conn: sqlite3.Connection) -> None:
@@ -146,6 +147,7 @@ class ChangeRecorder:
                 )
                 self._flushed = rows
             except sqlite3.Error as exc:
+                _raise_if_transaction_ended(conn, exc)
                 # A file last opened by an Obsidian from before the log has no
                 # table; the write itself stands.
                 # The next write tries again: Obsidian may have opened the file
@@ -194,4 +196,13 @@ def _stamp_last_modified(conn: sqlite3.Connection, now: float) -> None:
         if updated == 0:
             conn.execute("INSERT INTO Metadata (type, value) VALUES ('LastModified', ?)", (stamp,))
     except sqlite3.Error as exc:
+        _raise_if_transaction_ended(conn, exc)
         LOGGER.debug("Metadata.LastModified not stamped: %s", exc)
+
+
+def _raise_if_transaction_ended(conn: sqlite3.Connection, exc: sqlite3.Error) -> None:
+    """Re-raise ``exc`` when SQLite ended the transaction with it (a full disk,
+    an I/O error). The write is then lost too, so that error is the one to
+    report, not one to log and pass over."""
+    if not conn.in_transaction:
+        raise exc

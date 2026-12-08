@@ -1,13 +1,14 @@
 """Runtime validation helpers for public API methods."""
 
 import math
+import numbers
 from datetime import date
 
 from .exceptions import ValidationError
 
 MIN_DATE = date(1900, 1, 1)
-# The largest number Obsidian can hold: it keeps every value as a 32-bit float.
-F32_MAX = 3.4028234663852886e38
+# The largest number Obsidian can store.
+STORED_MAX = 3.4028234663852886e38
 
 
 def require_non_empty(value: str, *, field: str, method: str) -> None:
@@ -75,7 +76,7 @@ def storable(value: object) -> bool:
         number = float(value)  # pyright: ignore[reportArgumentType]
     except OverflowError:
         return False
-    return math.isfinite(number) and abs(number) <= F32_MAX
+    return math.isfinite(number) and abs(number) <= STORED_MAX
 
 
 def got(value: object) -> str:
@@ -84,6 +85,25 @@ def got(value: object) -> str:
     if kind in (int, float, str, bool, type(None)):
         return repr(value)
     return f"{value!r} ({kind.__module__}.{kind.__qualname__}; pass a Python int or float)"
+
+
+def production_volume(value: object, *, what: str, method: str) -> float | None:
+    """A production volume or rate as the file holds it. Any real number is a
+    Python float, whatever its type: a volume out of pandas is a numpy number,
+    and SQLite stored a numpy integer as its raw bytes, which Obsidian reads as
+    nothing. None and NaN (pandas' missing value) are an empty cell. Anything
+    else (text, a boolean, a number too large for a float) is refused, with
+    ``what`` naming the field, the well and the month or day."""
+    if value is None:
+        return None
+    # A bool is a Real to Python (True would be stored as 1.0), so it is refused first.
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValidationError(f"{method}: {what} must be a number or None; got {got(value)}")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValidationError(f"{method}: {what} is too large a number to store") from None
+    return None if math.isnan(number) else number
 
 
 def require_number(value: object, *, field: str, method: str) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 
 import pytest
+from conftest import create_attribute_schema
 
 from upstream_edge.obsidian_db import Database, RsvCat
 
@@ -60,6 +61,42 @@ def test_transaction_commits_and_rolls_back(tmp_path):
             raise ValueError("boom")
 
         assert db.well("P2") is None
+
+
+def _ended_by_sqlite(db: Database) -> None:
+    """A writer whose error made SQLite end the transaction, as after a full disk."""
+    with db._write_context() as conn:  # pyright: ignore[reportPrivateUsage]
+        conn.execute("ROLLBACK")
+        raise sqlite3.OperationalError("database or disk is full")
+
+
+def test_a_transaction_sqlite_ended_raises_the_real_error_and_writes_nothing(tmp_path):
+    db_path = tmp_path / "ended.obsdb"
+    create_attribute_schema(db_path)
+
+    with Database.open(db_path) as db:
+        # Uncaught: the caller sees the error that ended it, not a failed ROLLBACK.
+        with pytest.raises(sqlite3.OperationalError, match="disk is full"), db.transaction():
+            db.add_well("P1", rsv_cat=RsvCat.PDP)
+            _ended_by_sqlite(db)
+
+        # Caught and carried on: the next write and the commit refuse, instead
+        # of autocommitting a write the caller thought was in the transaction.
+        with pytest.raises(RuntimeError, match="SQLite ended this transaction"):
+            with db.transaction():
+                db.add_well("P2", rsv_cat=RsvCat.PDP)
+                with pytest.raises(sqlite3.OperationalError):
+                    _ended_by_sqlite(db)
+                db.add_well("P3", rsv_cat=RsvCat.PDP)
+        with pytest.raises(RuntimeError, match="SQLite ended this transaction"):
+            with db.transaction():
+                with pytest.raises(sqlite3.OperationalError):
+                    _ended_by_sqlite(db)
+
+        assert [w.prop_id for w in db.wells()] == []
+        with db.transaction():
+            db.add_well("P4", rsv_cat=RsvCat.PDP)
+        assert [w.prop_id for w in db.wells()] == ["P4"]
 
 
 def test_nested_transaction_raises(tmp_path):

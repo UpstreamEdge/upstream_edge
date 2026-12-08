@@ -200,9 +200,10 @@ class PriceModelSegment:
     ngl: float
 
 
+@_also_named(effective_date="start_date")
 @dataclass(frozen=True, slots=True)
 class ExpenseModel:
-    """Expense model segment."""
+    """Expense model segment. ``start_date`` is when a ``DATE_BASED`` segment starts."""
 
     name: str
     kind: ExpenseModelKind
@@ -211,12 +212,16 @@ class ExpenseModel:
     variable_gas: float
     variable_water: float
     age_months: int | None = None
-    effective_date: date | None = None
+    start_date: date | None = None
 
 
+@_also_named(effective_date="start_date")
 @dataclass(frozen=True, slots=True)
 class ExpenseModelSegment:
-    """Input segment for an expense model."""
+    """Input segment for an expense model.
+
+    ``AGE_BASED`` takes ``age_months`` and ``DATE_BASED`` takes ``start_date``.
+    """
 
     kind: ExpenseModelKind
     fixed_monthly: float
@@ -224,10 +229,10 @@ class ExpenseModelSegment:
     variable_gas: float
     variable_water: float
     age_months: int | None = None
-    effective_date: date | None = None
+    start_date: date | None = None
 
 
-@_also_named(ad_valorum_tax="ad_valorem_tax")
+@_also_named(ad_valorum_tax="ad_valorem_tax", effective_date="start_date")
 @dataclass(frozen=True, slots=True)
 class TaxModel:
     """Tax model segment. Every rate is a fraction (0.046 for 4.6%)."""
@@ -239,10 +244,10 @@ class TaxModel:
     sev_tax_ngl: float
     ad_valorem_tax: float
     age_months: int | None = None
-    effective_date: date | None = None
+    start_date: date | None = None
 
 
-@_also_named(ad_valorum_tax="ad_valorem_tax")
+@_also_named(ad_valorum_tax="ad_valorem_tax", effective_date="start_date")
 @dataclass(frozen=True, slots=True)
 class TaxModelSegment:
     """Input segment for a tax model. Every rate is a fraction (0.046 for 4.6%)."""
@@ -253,7 +258,7 @@ class TaxModelSegment:
     sev_tax_ngl: float
     ad_valorem_tax: float
     age_months: int | None = None
-    effective_date: date | None = None
+    start_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -204,8 +204,8 @@ def test_production_monthly_reads_native_yyyymm_dates(tmp_path):
             db.production_monthly("P1")
 
 
-# Obsidian's own table of spellings (its `rsvcat.rs` tests), each also with a
-# leading ARIES sort digit, plus the whole-text ones and the fallback.
+# Obsidian's own table of spellings, each also with a leading ARIES sort
+# digit, plus the whole-text ones and the fallback.
 _RSV_CAT_SPELLINGS = [
     ("PDP", RsvCat.PDP),
     ("PDNP", RsvCat.PDNP),

@@ -188,9 +188,9 @@ _SCENARIO_SCHEMA: tuple[str, ...] = (
 
 
 # The schema of the file Obsidian's Blank Database button wrote, unchanged,
-# until October 2026 (Obsidian's `assets/BlankDatabase.db`, user_version 0),
-# copied from its sqlite_master. It predates WellAttributes, so it is the file
-# a customer has when they create a blank database in that Obsidian and write
+# until October 2026 (user_version 0), copied from its sqlite_master. It
+# predates WellAttributes, so it is the file a user has when they create a
+# blank database in that Obsidian and write
 # to it from Python before Obsidian ever loads it. The file's seed rows (the
 # MAIN scenario and default models) are left out; no test needs them.
 _OBSIDIAN_2026_02_BLANK_SCHEMA: tuple[str, ...] = (
@@ -282,8 +282,6 @@ _OBSIDIAN_2026_02_BLANK_SCHEMA: tuple[str, ...] = (
         "capex_model_name TEXT, diff_model_name TEXT, tax_model_name TEXT, "
         "shrink_yield_model_name TEXT, interest_model_name TEXT)"
     ),
-    'CREATE TABLE "PredictorModel" (name TEXT, model BLOB, training_apis TEXT)',
-    'CREATE TABLE "PredictorAssignment" (prop_id TEXT, model_name TEXT)',
     'CREATE UNIQUE INDEX idx_Monthly on Monthly("prop_id", "month")',
     'CREATE UNIQUE INDEX idx_Daily on Daily("prop_id", "date")',
     'CREATE UNIQUE INDEX idx_TypeCurve on TypeCurve("name", "phase")',
@@ -306,8 +304,6 @@ _OBSIDIAN_2026_02_BLANK_SCHEMA: tuple[str, ...] = (
     "CREATE UNIQUE INDEX idx_ShrinkYieldModel ON ShrinkYieldModel (shrink_yield_model_name)",
     "CREATE UNIQUE INDEX idx_TaxModel ON TaxModel (tax_model_name, model_type)",
     "CREATE UNIQUE INDEX idx_WellModels ON WellModels (prop_id, scenario)",
-    "CREATE UNIQUE INDEX idx_PredictorModel ON PredictorModel (name)",
-    "CREATE UNIQUE INDEX idx_PredictorAssignment ON PredictorAssignment (prop_id)",
 )
 
 

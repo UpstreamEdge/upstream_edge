@@ -195,7 +195,7 @@ def test_shared_economic_model_readers(tmp_path):
     assert expense.kind is ExpenseModelKind.AGE_BASED
     assert expense.age_months == 18
     assert tax.kind is TaxModelKind.DATE_BASED
-    assert tax.effective_date == date(2026, 1, 1)
+    assert tax.start_date == date(2026, 1, 1)
     assert diff.oil_method is DiffType.DOLLAR
     assert shrink_yield.gas_shrink_frac == 0.12
 

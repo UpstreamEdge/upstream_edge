@@ -104,8 +104,8 @@ def test_snapshots_in_one_minute_get_obsidians_letters(tmp_path, monkeypatch):
 
 
 def test_a_version_in_the_newer_folder_takes_the_name_too(tmp_path, monkeypatch):
-    """A later Obsidian keeps versions in `_ObsidianVersions/<name>/`; no two
-    versions share a name across the two folders."""
+    """A version in `_ObsidianVersions/<name>/` counts too; no two versions
+    share a name across the two folders."""
     path = make(tmp_path)
     newer = tmp_path / "_ObsidianVersions" / "Field"
     newer.mkdir(parents=True)

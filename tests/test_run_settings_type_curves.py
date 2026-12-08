@@ -280,6 +280,14 @@ def test_a_date_that_does_not_move_logs_nothing(tmp_path):
     assert change_log(path) == []
 
 
+@pytest.mark.parametrize("month", [date(2000, 1, 1), date(2040, 12, 1)])
+def test_the_ends_of_the_ribbons_years_are_taken(tmp_path, month):
+    path = make(tmp_path)
+    with Database.open(path) as db:
+        db.set_run_settings("STANDARD", effective_date=month)
+        assert {s.name: s.effective_date for s in db.run_settings()}["STANDARD"] == month
+
+
 def test_set_run_settings_refusals(tmp_path):
     path = make(tmp_path)
     before = path.read_bytes()
@@ -291,6 +299,9 @@ def test_set_run_settings_refusals(tmp_path):
             db.set_run_settings("STANDARD", effective_date=date(2026, 7, 15))
         with pytest.raises(ValidationError, match="at least one field"):
             db.set_run_settings("STANDARD")
+        for outside in (date(1999, 12, 1), date(2041, 1, 1), date(9999, 12, 1)):
+            with pytest.raises(ValidationError, match=r"outside 2000-01 to 2040-12, the years"):
+                db.set_run_settings("STANDARD", effective_date=outside)
     with Database.open(path, read_only=True) as db, pytest.raises(ReadOnlyDatabaseError):
         db.set_run_settings("STANDARD", effective_date=date(2026, 7, 1))
     assert path.read_bytes() == before
@@ -555,7 +566,7 @@ def test_the_presets_read_as_obsidian_holds_them_whatever_the_rows_say(tmp_path)
         (1, -3, "EconLimit", (True, 7, 0)),
         (1, 300, "EconLimit", (True, 7, 0)),
         (1, 12, "EconLimitDelayMo(²)", (True, 12, 0)),  # a superscript two is no digit
-        (1, 12, "EconLimitDelayMo(99999999999)", (True, 12, 0)),  # past a 32-bit count
+        (1, 12, "EconLimitDelayMo(99999999999)", (True, 12, 0)),  # too large a count
     ],
 )
 def test_run_settings_values_obsidian_does_not_take(tmp_path, flag, years, cutoff, expected):

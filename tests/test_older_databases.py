@@ -94,8 +94,8 @@ def _create_main_and_monthly_only(path) -> None:
 
 
 def test_well_lifecycle_on_obsidian_2026_02_blank_database(tmp_path):
-    # The customer report: the first add_well on a new Blank Database failed
-    # with "UNIQUE constraint failed: WellAttributes.prop_id".
+    # The first add_well on a new Blank Database must not fail with
+    # "UNIQUE constraint failed: WellAttributes.prop_id".
     db_path = tmp_path / "blank.obsdb"
     create_obsidian_2026_02_blank_schema(db_path)
 
@@ -134,7 +134,7 @@ def test_delete_and_copy_well_cover_every_prop_id_table_in_the_blank_schema(tmp_
         db.add_well("P2", rsv_cat=RsvCat.PDP)
     tables = _prop_id_tables(db_path)
     # Give both wells a row in every table add_well left empty (Casing, Perfs,
-    # PredictorAssignment, production and the rest).
+    # production and the rest).
     exec_sql(
         db_path,
         [
@@ -150,7 +150,6 @@ def test_delete_and_copy_well_cover_every_prop_id_table_in_the_blank_schema(tmp_
         db.delete_well("P2", confirm=True)
 
     assert "Casing" in tables
-    assert "PredictorAssignment" in tables
     for table in tables:
         assert _count(db_path, table, "P1") > 0, table
         assert _count(db_path, table, "P2") == 0, table

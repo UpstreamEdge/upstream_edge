@@ -50,4 +50,5 @@ Thumbs.db
 *.obsdb-shm
 *.obsdb-wal
 
-# Keep intentional fixture regeneration scripts and docs trackable.
+# Local AI-assistant settings
+.claude/

@@ -72,7 +72,7 @@ def expense(kind=ExpenseModelKind.SIMPLE, fixed=2500.0, **start):
 
 
 def dated(day, fixed=2500.0):
-    return expense(ExpenseModelKind.DATE_BASED, fixed, effective_date=day)
+    return expense(ExpenseModelKind.DATE_BASED, fixed, start_date=day)
 
 
 def aged(months, fixed=2500.0):
@@ -134,15 +134,19 @@ def test_the_segment_is_the_place_in_the_models_own_reader(tmp_path):
     path = make(tmp_path)
     with Database.open(path, change_log=False) as db:
         db.set_expense_model("STEPPED", [aged(24, 900.0), aged(0, 1500.0), aged(6, 1200.0)])
+        db.set_tax_model(
+            "STEPPED",
+            [tax(TaxModelKind.AGE_BASED, age_months=m) for m in (12, 0, 6)],
+        )
     ref(path, "Expense", "STEPPED", "AGEBASED(6)", "fixed_monthly", "LOE")
     ref(path, "Expense", "STEPPED", "AGEBASED(24)", "variable_oil", "LOE")
     with Database.open(path) as db:
+        # By age, as Obsidian orders them, not as the stored text sorts (24 before 6).
         segments = db.expense_models("STEPPED")
+        assert [s.age_months for s in segments] == [0, 6, 24]
+        assert [s.age_months for s in db.tax_models("STEPPED")] == [0, 6, 12]
         refs = db.model_field_refs(name="STEPPED")
-        assert {segments[r.segment].age_months: r.field for r in refs} == {
-            6: "fixed_monthly",
-            24: "variable_oil",
-        }
+        assert [(r.segment, r.field) for r in refs] == [(1, "fixed_monthly"), (2, "variable_oil")]
 
 
 def test_a_reference_tied_to_no_segment_is_not_listed(tmp_path):
@@ -173,9 +177,34 @@ def test_one_segment_is_keyed_simple_and_a_simple_row_among_others_by_its_date(t
     with Database.open(path) as db:
         assert [(r.name, r.segment, r.field) for r in db.model_field_refs()] == [
             ("ONE", 0, "fixed_monthly"),
-            ("TWO", 1, "fixed_monthly"),
+            ("TWO", 0, "fixed_monthly"),
         ]
-        assert db.expense_models("TWO")[1].kind is ExpenseModelKind.SIMPLE
+        # 2000-01-01 comes before 2027-01-01, as in Obsidian.
+        assert db.expense_models("TWO")[0].kind is ExpenseModelKind.SIMPLE
+
+
+def test_a_stored_date_with_a_time_keeps_every_segment_in_its_place(tmp_path):
+    path = make(tmp_path)
+    exec_sql(
+        path,
+        [
+            "insert into DiffModel values ('TIMED', '2026-01-01 00:00:00', "
+            "'DOLLAR', -2.0, 'FRACTION', 0.9, 'FRACTION', 0.4, 'DOLLAR', 0.0)",
+            "insert into DiffModel values ('TIMED', '2027-06-01', "
+            "'DOLLAR', -1.0, 'FRACTION', 0.9, 'FRACTION', 0.4, 'DOLLAR', 0.0)",
+            "insert into ExpenseModel values ('TIMED', 'DATEBASED(2026-01-01 00:00:00)', "
+            "1.0, 1.0, 1.0, 1.0)",
+            "insert into ExpenseModel values ('TIMED', 'DATEBASED(2027-06-01)', 2.0, 1.0, 1.0, 1.0)",
+        ],
+    )
+    ref(path, "Diff", "TIMED", "DATEBASED(2027-06-01)", "oil_diff", "LOE")
+    ref(path, "Expense", "TIMED", "DATEBASED(2027-06-01)", "fixed_monthly", "LOE")
+    with Database.open(path) as db:
+        assert len(db.diff_models("TIMED")) == 2
+        assert [(r.kind, r.segment) for r in db.model_field_refs(name="TIMED")] == [
+            (ModelKind.DIFF, 1),
+            (ModelKind.EXPENSE, 1),
+        ]
 
 
 @pytest.mark.parametrize("stored", ["ad_valorum_tax", "ad_valorem_tax"])
@@ -209,7 +238,7 @@ def test_a_differential_segment_is_keyed_by_its_month_and_shrink_yield_has_one(t
 
 def test_rows_obsidian_would_skip_are_skipped(tmp_path):
     path = make(tmp_path)
-    ref(path, "Royalty", "OPEX", "SIMPLE", "fixed_monthly", "LOE")  # a kind this era lacks
+    ref(path, "Royalty", "OPEX", "SIMPLE", "fixed_monthly", "LOE")  # a kind Obsidian does not have
     ref(path, "Expense", "OPEX", "SIMPLE", "fixed_monthly", "  ")  # no column named
     ref(path, "Expense", "OPEX", "SIMPLE", "variable_oil", "LOE")
     with Database.open(path) as db:

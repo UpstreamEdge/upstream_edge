@@ -22,6 +22,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 
+from ._sql import parse_date
 from .enums import ModelKind
 from .exceptions import ValidationError
 from .models import ModelFieldRef
@@ -64,9 +65,8 @@ SIMPLE_KEY = "SIMPLE"
 # Where Obsidian starts a SIMPLE segment when its model has other segments too.
 _SIMPLE_START = date(2000, 1, 1)
 
-# The database spells the ad valorem rate `ad_valorum_tax`; a later Obsidian
-# will write `ad_valorem_tax`. Either is read, and reported under the correct
-# spelling.
+# A database spells the ad valorem rate `ad_valorum_tax` or `ad_valorem_tax`.
+# Either is read, and reported under the correct spelling.
 AD_VALOREM = "ad_valorem_tax"
 AD_VALORUM = "ad_valorum_tax"
 
@@ -367,7 +367,10 @@ def _stored_starts(conn: sqlite3.Connection, kind: ModelKind, name: str) -> list
         )
         if start is not None:
             starts.append(start)
-    return starts
+    # The stored text sorts AGEBASED(12) before AGEBASED(6); the readers
+    # return Obsidian's order, and a reference's segment counts in it. The
+    # sort is stable, so starts that tie keep the query's order, as there.
+    return sorted(starts, key=_order)
 
 
 def _reader_order_keys(conn: sqlite3.Connection, kind: ModelKind, name: str) -> list[str]:
@@ -376,21 +379,22 @@ def _reader_order_keys(conn: sqlite3.Connection, kind: ModelKind, name: str) -> 
 
 
 def _diff_start(value: object) -> Start | None:
-    try:
-        return month_start(date.fromisoformat(str(value)))
-    except ValueError:
-        return None
+    # Parsed as the reader parses it, so a segment the reader returns is
+    # never left out here (that would shift every later segment's place).
+    parsed = parse_date(value)
+    return None if parsed is None else month_start(parsed)
 
 
 def _model_type_start(text: str) -> Start | None:
     """An expense or tax row's start from its ``model_type`` text."""
     if text == SIMPLE_KEY:
         return simple_start()
-    try:
-        if text.startswith("AGEBASED(") and text.endswith(")"):
+    if text.startswith("AGEBASED(") and text.endswith(")"):
+        try:
             return aged_start(int(text[9:-1]))
-        if text.startswith("DATEBASED(") and text.endswith(")"):
-            return dated_start(date.fromisoformat(text[10:-1]))
-    except ValueError:
-        return None
+        except ValueError:
+            return None
+    if text.startswith("DATEBASED(") and text.endswith(")"):
+        parsed = parse_date(text[10:-1])
+        return None if parsed is None else dated_start(parsed)
     return None

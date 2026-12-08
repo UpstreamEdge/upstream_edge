@@ -1,7 +1,7 @@
 """Typed Python client for Obsidian SQLite databases.
 
-AI agents: an orientation guide ships with this package as ``AGENTS.md``
-(in this directory), also available at
+AI agents: an orientation guide ships with this library as ``AGENTS.md``
+(in the ``upstream_edge`` directory, one up from this one), also available at
 https://github.com/UpstreamEdge/upstream_edge/blob/main/AGENTS.md.
 Read it before writing code against this library.
 """

@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import date, datetime
 from pathlib import Path
 from types import TracebackType
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from . import _pandas, attributes, readers, writers
@@ -59,11 +60,24 @@ from .models import (
 )
 from .types import AttributeValue
 
+if TYPE_CHECKING:
+    import pandas
+
 LOGGER = logging.getLogger("upstream_edge.obsidian_db")
 
 
 class Database:
-    """Open Obsidian SQLite databases and coordinate safe access."""
+    """Open Obsidian SQLite databases and coordinate safe access.
+
+    The names of models, scenarios and run settings ignore letter case and
+    outer spaces: ``main`` is ``MAIN``. A name that differs from a stored one
+    only by letter case, or by spaces around it, is that stored name in
+    every reader and writer, so ``set_price_model("main", ...)`` replaces
+    ``MAIN``. A new name is saved without its outer spaces. A file that
+    already holds both ``main`` and ``MAIN`` keeps both: each is reached by
+    its exact spelling, and any other spelling is the first of them in name
+    order.
+    """
 
     def __init__(
         self,
@@ -207,7 +221,10 @@ class Database:
         """Open a write transaction.
 
         Raises:
-            RuntimeError: The database is closed or another transaction is already open.
+            RuntimeError: The database is closed, another transaction is
+                already open, or SQLite ended this one after an error that the
+                block caught (a full disk, an I/O error); then none of its
+                writes were saved.
             DatabaseLockedError: Another process holds SQLite's write lock.
             ReadOnlyDatabaseError: The database is open for reading only.
         """
@@ -231,11 +248,22 @@ class Database:
         LOGGER.debug("began transaction for %s", self._path)
         try:
             yield
+            if not conn.in_transaction:
+                # A writer's error made SQLite end the transaction and the
+                # caller caught it: committing now would write nothing they
+                # meant to keep, so say so instead.
+                raise RuntimeError(_TRANSACTION_ENDED)
             # The ChangeLog rows and the last-modified stamp go in with the
             # changes they describe, so they commit or roll back together.
             self._changes.flush(conn)
         except BaseException:
-            conn.execute("ROLLBACK")
+            # SQLite ends a transaction by itself after some errors (a full
+            # disk, an I/O error, a lock it could not wait out). There is then
+            # nothing to roll back, and the error that ended it is the one the
+            # caller must see, not a failed ROLLBACK.
+            if conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
             LOGGER.debug("rolled back transaction for %s", self._path)
             raise
         else:
@@ -277,8 +305,8 @@ class Database:
             RuntimeError: A transaction is open; take the snapshot before or after it.
             DatabaseLockedError: Another process holds SQLite's write lock; no
                 copy is left behind.
-            FileExistsError: Every name for this minute is taken (ten snapshots
-                of one database inside a minute); wait and call again.
+            FileExistsError: Every name for this minute is taken (eleven
+                snapshots of one database inside a minute); wait and call again.
         """
         conn = self._ensure_open()
         source = self._file
@@ -301,7 +329,7 @@ class Database:
         archive.mkdir(exist_ok=True)
         try:
             # Claim the name before copying. Creating the file fails if the
-            # name is taken: by an eleventh snapshot of this minute, or by
+            # name is taken: by a twelfth snapshot of this minute, or by
             # Obsidian or another script in the moment since the name was
             # chosen. That version is theirs and is left alone; from here on
             # the file is this call's own to remove.
@@ -341,12 +369,24 @@ class Database:
                 # back what it had done so far. A caller who catches the error
                 # and carries on then commits whole writes only, never the
                 # first half of one.
+                if not conn.in_transaction:
+                    # SQLite ended the caller's transaction after an earlier
+                    # error; a savepoint now would autocommit on its own.
+                    raise RuntimeError(_TRANSACTION_ENDED)
                 conn.execute("SAVEPOINT writer")
                 try:
                     yield conn
                 except BaseException:
-                    conn.execute("ROLLBACK TO writer")
-                    conn.execute("RELEASE writer")
+                    if conn.in_transaction:
+                        try:
+                            conn.execute("ROLLBACK TO writer")
+                            conn.execute("RELEASE writer")
+                        except sqlite3.Error:
+                            # The half write cannot be taken back alone, so
+                            # the whole transaction goes; nothing half done
+                            # can then be committed.
+                            with suppress(sqlite3.Error):
+                                conn.execute("ROLLBACK")
                     raise
                 conn.execute("RELEASE writer")
                 self._changes.wrote()
@@ -356,9 +396,12 @@ class Database:
                 self._changes.wrote()
         except sqlite3.OperationalError as exc:
             table = missing_table_name(exc)
-            if table is None:
+            if table is not None:
+                raise MissingTableError(table) from exc
+            locked = _locked_error(exc)
+            if locked is exc:
                 raise
-            raise MissingTableError(table) from exc
+            raise locked from exc
 
     def wells(self) -> list[Well]:
         """Return all well headers ordered by PropID.
@@ -432,15 +475,15 @@ class Database:
         """
         return readers.production_daily(self._ensure_open(), prop_id)
 
-    def wells_df(self):
+    def wells_df(self) -> pandas.DataFrame:
         """Return all well headers as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.wells(), Well)
 
-    def production_monthly_df(self, prop_id: str | None = None):
+    def production_monthly_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return monthly production as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.production_monthly(prop_id), MonthlyRow)
 
-    def production_daily_df(self, prop_id: str | None = None):
+    def production_daily_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return daily production as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.production_daily(prop_id), DailyRow)
 
@@ -455,11 +498,14 @@ class Database:
 
         ``model`` is a forecast-model name, not a scenario. To read the curves a
         scenario actually uses, first read its ``forecast_model`` from
-        ``scenarios()`` and pass that as ``model``.
+        ``scenarios()`` and pass that as ``model``. Names ignore letter case and
+        outer spaces: ``main`` is ``MAIN``.
         """
         return readers.forecasts(self._ensure_open(), prop_id, model)
 
-    def forecasts_df(self, prop_id: str | None = None, model: str | None = None):
+    def forecasts_df(
+        self, prop_id: str | None = None, model: str | None = None
+    ) -> pandas.DataFrame:
         """Return forecast rows as a pandas DataFrame.
 
         ``monthly_volumes`` is empty on a segment's row and holds the list of
@@ -477,11 +523,12 @@ class Database:
         """Return price model segments, optionally filtered by name.
 
         To read the deck a scenario actually uses, first read its ``price_model``
-        from ``scenarios()`` and pass that as ``name``.
+        from ``scenarios()`` and pass that as ``name``. Names ignore letter case
+        and outer spaces: ``main`` is ``MAIN``.
         """
         return readers.price_models(self._ensure_open(), name)
 
-    def price_models_df(self, name: str | None = None):
+    def price_models_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return price model segments as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.price_models(name), PriceModel)
 
@@ -489,7 +536,7 @@ class Database:
         """Return expense model segments, optionally filtered by name."""
         return readers.expense_models(self._ensure_open(), name)
 
-    def expense_models_df(self, name: str | None = None):
+    def expense_models_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return expense model segments as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.expense_models(name), ExpenseModel)
 
@@ -497,7 +544,7 @@ class Database:
         """Return tax model segments, optionally filtered by name."""
         return readers.tax_models(self._ensure_open(), name)
 
-    def tax_models_df(self, name: str | None = None):
+    def tax_models_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return tax model segments as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.tax_models(name), TaxModel)
 
@@ -505,7 +552,7 @@ class Database:
         """Return differential model segments, optionally filtered by name."""
         return readers.diff_models(self._ensure_open(), name)
 
-    def diff_models_df(self, name: str | None = None):
+    def diff_models_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return differential model segments as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.diff_models(name), DiffModel)
 
@@ -513,7 +560,7 @@ class Database:
         """Return shrink/yield models, optionally filtered by name."""
         return readers.shrink_yield_models(self._ensure_open(), name)
 
-    def shrink_yield_models_df(self, name: str | None = None):
+    def shrink_yield_models_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return shrink/yield models as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.shrink_yield_models(name), ShrinkYieldModel)
 
@@ -528,7 +575,9 @@ class Database:
         """
         return readers.well_models(self._ensure_open(), prop_id, scenario)
 
-    def well_models_df(self, prop_id: str | None = None, scenario: str | None = None):
+    def well_models_df(
+        self, prop_id: str | None = None, scenario: str | None = None
+    ) -> pandas.DataFrame:
         """Return per-well scenario model assignments as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.well_models(prop_id, scenario), WellModels)
 
@@ -536,7 +585,7 @@ class Database:
         """Return interest schedule rows."""
         return readers.interest(self._ensure_open(), prop_id, model)
 
-    def interest_df(self, prop_id: str | None = None, model: str | None = None):
+    def interest_df(self, prop_id: str | None = None, model: str | None = None) -> pandas.DataFrame:
         """Return interest schedule rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.interest(prop_id, model), Interest)
 
@@ -544,7 +593,7 @@ class Database:
         """Return capex schedule rows."""
         return readers.capex(self._ensure_open(), prop_id, model)
 
-    def capex_df(self, prop_id: str | None = None, model: str | None = None):
+    def capex_df(self, prop_id: str | None = None, model: str | None = None) -> pandas.DataFrame:
         """Return capex schedule rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.capex(prop_id, model), Capex)
 
@@ -554,7 +603,9 @@ class Database:
         """Return abandonment cost rows."""
         return readers.abandonment(self._ensure_open(), prop_id, model)
 
-    def abandonment_df(self, prop_id: str | None = None, model: str | None = None):
+    def abandonment_df(
+        self, prop_id: str | None = None, model: str | None = None
+    ) -> pandas.DataFrame:
         """Return abandonment cost rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.abandonment(prop_id, model), Abandonment)
 
@@ -566,7 +617,7 @@ class Database:
         """
         return readers.scenarios(self._ensure_open(), name)
 
-    def scenarios_df(self, name: str | None = None):
+    def scenarios_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return scenarios as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.scenarios(name), Scenario)
 
@@ -579,7 +630,7 @@ class Database:
         """
         return readers.run_settings(self._ensure_open(), name)
 
-    def run_settings_df(self, name: str | None = None):
+    def run_settings_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return run settings as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.run_settings(name), RunSettings)
 
@@ -590,7 +641,7 @@ class Database:
         """
         return readers.type_curves(self._ensure_open(), name)
 
-    def type_curves_df(self, name: str | None = None):
+    def type_curves_df(self, name: str | None = None) -> pandas.DataFrame:
         """Return saved type curves as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.type_curves(name), TypeCurve)
 
@@ -608,7 +659,9 @@ class Database:
         """
         return readers.model_field_refs(self._ensure_open(), kind, name)
 
-    def model_field_refs_df(self, kind: ModelKind | None = None, name: str | None = None):
+    def model_field_refs_df(
+        self, kind: ModelKind | None = None, name: str | None = None
+    ) -> pandas.DataFrame:
         """Return per-well model field references as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.model_field_refs(kind, name), ModelFieldRef)
 
@@ -616,7 +669,7 @@ class Database:
         """Return directional survey rows."""
         return readers.surveys(self._ensure_open(), prop_id)
 
-    def surveys_df(self, prop_id: str | None = None):
+    def surveys_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return directional survey rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.surveys(prop_id), SurveyPoint)
 
@@ -624,7 +677,7 @@ class Database:
         """Return reservoir top and thickness rows."""
         return readers.reservoirs(self._ensure_open(), prop_id)
 
-    def reservoirs_df(self, prop_id: str | None = None):
+    def reservoirs_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return reservoir top and thickness rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.reservoirs(prop_id), Reservoir)
 
@@ -632,7 +685,7 @@ class Database:
         """Return completion rows."""
         return readers.completions(self._ensure_open(), prop_id)
 
-    def completions_df(self, prop_id: str | None = None):
+    def completions_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return completion rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.completions(prop_id), Completion)
 
@@ -640,7 +693,7 @@ class Database:
         """Return perforation interval rows."""
         return readers.perfs(self._ensure_open(), prop_id)
 
-    def perfs_df(self, prop_id: str | None = None):
+    def perfs_df(self, prop_id: str | None = None) -> pandas.DataFrame:
         """Return perforation interval rows as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.perfs(prop_id), Perfs)
 
@@ -648,7 +701,7 @@ class Database:
         """Return user-defined WellAttributes columns in table order."""
         return attributes.list_attribute_columns(self._ensure_open())
 
-    def list_attribute_columns_df(self):
+    def list_attribute_columns_df(self) -> pandas.DataFrame:
         """Return user-defined WellAttributes columns as a pandas DataFrame."""
         return _pandas.from_dataclass_rows(self.list_attribute_columns(), AttributeColumn)
 
@@ -656,7 +709,7 @@ class Database:
         """Return one well's WellAttributes values."""
         return attributes.well_attributes(self._ensure_open(), prop_id)
 
-    def well_attributes_df(self, prop_id: str):
+    def well_attributes_df(self, prop_id: str) -> pandas.DataFrame:
         """Return one well's WellAttributes values as a pandas DataFrame."""
         return _pandas.from_single_mapping(self.well_attributes(prop_id))
 
@@ -664,7 +717,7 @@ class Database:
         """Return WellAttributes values for every PropID."""
         return attributes.all_well_attributes(self._ensure_open())
 
-    def all_well_attributes_df(self):
+    def all_well_attributes_df(self) -> pandas.DataFrame:
         """Return all WellAttributes values as a pandas DataFrame."""
         return _pandas.from_mapping_rows(self.all_well_attributes())
 
@@ -683,8 +736,9 @@ class Database:
         """Delete a well, its rows in the per-well tables, and its individual econ models.
 
         The per-well tables are Monthly, Daily, Forecast, WellModels, Interest,
-        Capex, Abandonment, Survey, Reservoir, Completion, Perfs, WellAttributes
-        and a couple of rarely used ones; one the file does not have is skipped.
+        Capex, Abandonment, Survey, Reservoir, Completion, Casing, Perfs,
+        WellAttributes, DailyPressure and ForecastVolumes; one the file does not
+        have is skipped. The well's change history goes with it.
         """
         with self._write_context() as conn:
             writers.delete_well(conn, prop_id, confirm=confirm)
@@ -718,12 +772,20 @@ class Database:
             writers.set_daily_prod(conn, rows)
 
     def delete_monthly_prod(self, prop_id: str | None = None, *, confirm: bool = False) -> None:
-        """Delete monthly production rows."""
+        """Delete monthly production rows.
+
+        ``prop_id=None`` deletes the monthly production of every well; pass an
+        id to limit it to one. ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             writers.delete_monthly_prod(conn, prop_id, confirm=confirm)
 
     def delete_daily_prod(self, prop_id: str | None = None, *, confirm: bool = False) -> None:
-        """Delete daily production rows."""
+        """Delete daily production rows.
+
+        ``prop_id=None`` deletes the daily production of every well; pass an
+        id to limit it to one. ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             writers.delete_daily_prod(conn, prop_id, confirm=confirm)
 
@@ -736,11 +798,13 @@ class Database:
         here only stores the curve; it is not applied until a scenario points at
         the name via ``set_scenario(scenario, forecast_model=model)``. One model
         name can hold curves for many wells, and a scenario applies that whole
-        named set globally.
+        named set globally. Names ignore letter case and outer spaces:
+        ``main`` is ``MAIN``.
 
         A decline segment is rounded on save: rate and b-factor to two
         decimals, declines to four. A segment with a ``type_curve`` saves only
-        the curve name. Out-of-range values raise ``ValidationError``.
+        the curve name. Out-of-range values raise ``ValidationError``, and so
+        does an incline with no decline segment after it in the same phase.
         """
         with self._write_context() as conn:
             self._changes.add(writers.set_forecast(conn, prop_id, model, phase, segments))
@@ -754,6 +818,11 @@ class Database:
         confirm: bool = False,
     ) -> None:
         """Delete forecast rows matching optional filters.
+
+        Each filter left as ``None`` matches everything: ``prop_id=None``
+        deletes the forecasts of every well, and ``model=None`` those of every
+        forecast model, so with neither every forecast in the file goes. Pass
+        an id and a model to limit it. ``confirm=True`` is required.
 
         Without ``phase`` a forecast is deleted whole: its segments and any
         stored monthly volumes it starts with. With ``phase`` only that phase's
@@ -769,7 +838,8 @@ class Database:
         This stores a named, shared price deck; it does not assign it to anyone.
         A price model is applied globally to a scenario's wells via
         ``set_scenario(scenario, price_model=name)`` — there is no per-well price
-        assignment.
+        assignment. Names ignore letter case and outer spaces: ``main`` is
+        ``MAIN``.
 
         Each segment is saved on the first day of its month, one segment per
         month. Prices are rounded to five decimals.
@@ -858,7 +928,11 @@ class Database:
             self._changes.add(writers.delete_shrink_yield_model(conn, name, confirm=confirm))
 
     def create_scenario(self, name: str, *, copy_from: str | None = None) -> None:
-        """Create a scenario, optionally copying another scenario's assignments."""
+        """Create a scenario, optionally copying another scenario's assignments.
+
+        Names ignore letter case and outer spaces, so a name that differs
+        from an existing scenario only by those raises ``DuplicateError``.
+        """
         with self._write_context() as conn:
             writers.create_scenario(conn, name, copy_from=copy_from)
 
@@ -888,6 +962,7 @@ class Database:
         hard error (it is a named entity), while a missing ``forecast_model``
         only warns (it is a label in the Forecast table that you may populate
         later). This is a partial update — only the kwargs you pass are written.
+        Names ignore letter case and outer spaces: ``main`` is ``MAIN``.
         """
         with self._write_context() as conn:
             writers.set_scenario(conn, name, forecast_model=forecast_model, price_model=price_model)
@@ -897,10 +972,13 @@ class Database:
 
         ``effective_date`` is the first day of the month the economics run from,
         for example ``date(2026, 7, 1)``. Each run settings keeps its own.
+        Names ignore letter case and outer spaces.
 
         Raises:
             ModelNotFoundError: The database has no run settings of that name.
-            ValidationError: The date is not the first of a month.
+            ValidationError: No date was given, or it is not the first of a
+                month from 2000-01 to 2040-12 (the years Obsidian's Economics
+                ribbon offers).
         """
         with self._write_context() as conn:
             self._changes.add(writers.set_run_settings(conn, name, effective_date=effective_date))
@@ -923,7 +1001,11 @@ class Database:
         These six model kinds are assigned per well within a scenario. The two
         scenario-global kinds — forecast and price — are *not* set here; use
         ``set_scenario`` for those. This is a partial update: only the kwargs
-        you pass are written, and the rest are left unchanged.
+        you pass are written, and the rest are left unchanged. Names ignore
+        letter case and outer spaces: ``main`` is ``MAIN``.
+
+        ``exp_model`` is the old name of ``expense_model``, kept for scripts
+        written before 1.3; pass one or the other, not both.
         """
         with self._write_context() as conn:
             self._changes.add(
@@ -960,7 +1042,14 @@ class Database:
         *,
         confirm: bool = False,
     ) -> None:
-        """Delete interest rows matching optional filters."""
+        """Delete interest rows matching optional filters.
+
+        Each filter left as ``None`` matches everything: ``prop_ids=None``
+        deletes the interests of every well, and ``model=None`` those of every
+        interest model, so with neither every interest row goes. A well
+        assigned an interest model it has no row on runs at zero interest.
+        ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.delete_interest(conn, prop_ids, model, confirm=confirm))
 
@@ -972,7 +1061,13 @@ class Database:
     def delete_capex(
         self, prop_id: str | None = None, model: str | None = None, *, confirm: bool = False
     ) -> None:
-        """Delete capex rows matching optional filters."""
+        """Delete capex rows matching optional filters.
+
+        Each filter left as ``None`` matches everything: ``prop_id=None``
+        deletes the capex of every well, and ``model=None`` that of every
+        capex model, so with neither every capex row goes.
+        ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             self._changes.add(writers.delete_capex(conn, prop_id, model, confirm=confirm))
 
@@ -991,7 +1086,11 @@ class Database:
             writers.set_surveys(conn, prop_id, points)
 
     def delete_surveys(self, prop_id: str | None = None, *, confirm: bool = False) -> None:
-        """Delete survey rows."""
+        """Delete survey rows.
+
+        ``prop_id=None`` deletes the surveys of every well; pass an id to
+        limit it to one. ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             writers.delete_surveys(conn, prop_id, confirm=confirm)
 
@@ -1020,7 +1119,13 @@ class Database:
         reservoir: str | None = None,
         confirm: bool = False,
     ) -> None:
-        """Delete reservoir rows matching optional filters."""
+        """Delete reservoir rows matching optional filters.
+
+        Each filter left as ``None`` matches everything: ``prop_id=None``
+        deletes the named reservoir's rows on every well, and with no
+        ``reservoir`` either, every reservoir row goes. ``confirm=True`` is
+        required.
+        """
         with self._write_context() as conn:
             writers.delete_reservoir_data(conn, prop_id, reservoir, confirm=confirm)
 
@@ -1053,7 +1158,11 @@ class Database:
             writers.set_perfs(conn, prop_id, perfs)
 
     def delete_perfs(self, prop_id: str | None = None, *, confirm: bool = False) -> None:
-        """Delete perforation rows."""
+        """Delete perforation rows.
+
+        ``prop_id=None`` deletes the perforations of every well; pass an id to
+        limit it to one. ``confirm=True`` is required.
+        """
         with self._write_context() as conn:
             writers.delete_perfs(conn, prop_id, confirm=confirm)
 
@@ -1099,9 +1208,8 @@ class Database:
         return self._conn
 
 
-# Where Obsidian keeps a database's versions: the folder beside the file that
-# every build writes today, and the per-database folder a later build moves to.
-# Both are read when a new version is named, so no two share a name.
+# The folders Obsidian can keep a database's versions in. Both are read when a
+# new version is named, so no two share a name.
 _ARCHIVE_FOLDER = "_Archive"
 _VERSIONS_FOLDER = "_ObsidianVersions"
 
@@ -1151,6 +1259,12 @@ def _next_version_stamp(proposed: str, folders: list[Path]) -> str:
         if not any(f"{proposed}{letter}" in name for name in names):
             return f"{proposed}{letter}"
     return f"{proposed}X"
+
+
+_TRANSACTION_ENDED = (
+    "SQLite ended this transaction after an earlier error in it, so none of its "
+    "writes were saved; leave the `with db.transaction():` block and start a new one"
+)
 
 
 def _locked_error(exc: sqlite3.OperationalError) -> sqlite3.OperationalError | DatabaseLockedError:

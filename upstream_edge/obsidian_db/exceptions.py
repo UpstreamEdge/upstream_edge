@@ -65,8 +65,12 @@ class ValidationError(ObsidianDbError):
     """Raised when a public method receives invalid input."""
 
 
-class MissingDependencyError(ObsidianDbError):
-    """Raised when an optional dependency is required but not installed."""
+class MissingDependencyError(ObsidianDbError, ImportError):
+    """Raised when an optional dependency is required but not installed.
+
+    It is also an ``ImportError``, so ``except ImportError:`` catches a missing
+    pandas from ``obsidian_db`` and ``obsidian_api`` alike.
+    """
 
 
 class MonthlyVolumesWarning(UserWarning):
